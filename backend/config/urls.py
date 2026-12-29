@@ -11,6 +11,7 @@ urlpatterns = [
     path('api/', include('customers.urls')),
     path('api/', include('payments.urls')),
     path('api/', include('notifications.urls')),
+    path('api/', include('repairs.urls')),
 ]
 
 if settings.DEBUG:

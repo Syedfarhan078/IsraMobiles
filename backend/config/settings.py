@@ -85,6 +85,7 @@ INSTALLED_APPS = [
     'customers',
     'payments',
     'notifications',
+    'repairs',
 
 ]
 
@@ -284,6 +285,8 @@ REST_FRAMEWORK = {
         'payment_verify': os.getenv('PAYMENT_VERIFY_IP_THROTTLE', '60/hour'),
         'payment_status': os.getenv('PAYMENT_STATUS_IP_THROTTLE', '120/hour'),
         'payment_upi_utr': os.getenv('PAYMENT_UPI_UTR_IP_THROTTLE', '20/hour'),
+        'repair_booking': os.getenv('REPAIR_BOOKING_THROTTLE', '30/hour'),
+        'repair_cancel': os.getenv('REPAIR_CANCEL_THROTTLE', '30/hour'),
     }
 }
 
@@ -322,6 +325,7 @@ STORE_PICKUP_MAP_URL = os.getenv(
     'https://maps.app.goo.gl/PguY9VrjvK2APnUy8?g_st=ac',
 ).strip()
 SHOP_OWNER_EMAIL = os.getenv('SHOP_OWNER_EMAIL', '').strip()
+REPAIR_STAFF_EMAIL = os.getenv('REPAIR_STAFF_EMAIL', '').strip()
 DELIVERY_CHARGE = _parse_optional_decimal(os.getenv('DELIVERY_CHARGE', '').strip())
 
 # Razorpay payment gateway configuration (Set RAZORPAY_TEST_MODE_ONLY=False in Render only with rzp_live_ keys)
