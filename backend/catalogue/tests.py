@@ -1,4 +1,5 @@
 import tempfile
+from datetime import timedelta
 from decimal import Decimal
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
@@ -6,6 +7,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import models
 from django.test import override_settings
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 from customers.models import Customer
@@ -241,23 +243,36 @@ class ProductArchivalAndAdminDeletionTests(APITestCase):
         self.assertEqual(detail_res.status_code, status.HTTP_404_NOT_FOUND)
 
         # Archived product / variant cannot be purchased via checkout API
-        checkout_res = self.client.post(
-            reverse('order-create'),
-            {
-                'customer_name': 'Amina Khan',
-                'customer_mobile': '9876543210',
-                'fulfilment_method': 'store_pickup',
-                'items': [
-                    {
-                        'product_id': self.product.id,
-                        'variant_id': self.variant_a.id,
-                        'quantity': 1,
-                    }
-                ],
-            },
-            format='json',
-        )
+        from customers.models import Customer
+
+        buyer, _ = Customer.get_or_create_for_email('catbuyer@gmail.com')
+        self.client.force_authenticate(user=buyer.user)
+        with self.settings(
+            RAZORPAY_ENABLED=True,
+            RAZORPAY_KEY_ID='rzp_test_cat',
+            RAZORPAY_KEY_SECRET='rzp_sec_cat',
+        ):
+            checkout_res = self.client.post(
+                reverse('order-create'),
+                {
+                    'customer_name': 'Amina Khan',
+                    'customer_mobile': '9876543210',
+                    'fulfilment_method': 'store_pickup',
+                    'payment_method': 'razorpay',
+                    'pickup_date': (timezone.localdate() + timedelta(days=1)).isoformat(),
+                    'pickup_time': '14:00',
+                    'items': [
+                        {
+                            'product_id': self.product.id,
+                            'variant_id': self.variant_a.id,
+                            'quantity': 1,
+                        }
+                    ],
+                },
+                format='json',
+            )
         self.assertEqual(checkout_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('items', checkout_res.data)
         self.assertEqual(Order.objects.count(), 0)
 
     def test_deletion_blocked_for_inventory_movements_and_admin_can_archive_instead(self):

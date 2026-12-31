@@ -1,7 +1,7 @@
 from django.db import transaction
 from rest_framework import serializers
 from core.validators import normalize_indian_mobile
-from .models import Customer
+from .models import Customer, CustomerGoogleIdentity
 
 
 def _normalize_otp_email(value):
@@ -33,10 +33,19 @@ class VerifyOTPSerializer(serializers.Serializer):
         return cleaned
 
 
+class GoogleCredentialSerializer(serializers.Serializer):
+    credential = serializers.CharField(
+        max_length=16384,
+        trim_whitespace=True,
+        allow_blank=False,
+    )
+
+
 class CustomerSerializer(serializers.ModelSerializer):
     name = serializers.SerializerMethodField()
     email = serializers.SerializerMethodField()
     mobile_number = serializers.SerializerMethodField()
+    has_google_linked = serializers.SerializerMethodField()
 
     class Meta:
         model = Customer
@@ -44,12 +53,26 @@ class CustomerSerializer(serializers.ModelSerializer):
             'id',
             'name',
             'email',
+            'is_email_verified',
+            'email_verified_at',
+            'has_google_linked',
             'mobile_number',
             'is_active',
             'created_at',
             'updated_at',
         ]
-        read_only_fields = ['id', 'name', 'email', 'mobile_number', 'is_active', 'created_at', 'updated_at']
+        read_only_fields = [
+            'id',
+            'name',
+            'email',
+            'is_email_verified',
+            'email_verified_at',
+            'has_google_linked',
+            'mobile_number',
+            'is_active',
+            'created_at',
+            'updated_at',
+        ]
 
     def get_name(self, obj):
         user_name = obj.user.get_full_name().strip()
@@ -68,6 +91,11 @@ class CustomerSerializer(serializers.ModelSerializer):
 
     def get_mobile_number(self, obj):
         return obj.mobile_number or ''
+
+    def get_has_google_linked(self, obj):
+        return obj.google_identities.filter(
+            provider=CustomerGoogleIdentity.Provider.GOOGLE,
+        ).exists()
 
 
 class CustomerProfileUpdateSerializer(serializers.ModelSerializer):

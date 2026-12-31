@@ -42,3 +42,33 @@ Existing legacy Google Apps Script settings (`GOOGLE_APPS_SCRIPT_OTP_URL`, `GOOG
   - Brevo transactional webhooks do **not** sign payloads with an HMAC request-body signature. They support `Authorization: Bearer <token>` and IP range allowlisting (`1.179.112.0/20`, `172.246.240.0/20`).
   - The webhook endpoint is **fail-closed**: it returns HTTP `503` if `BREVO_WEBHOOK_TOKEN` is unset, `401`/`403` on missing/mismatched Bearer tokens (using constant-time comparison), and deduplicates callbacks in `EmailWebhookEvent`.
   - When deployed behind Render's shared reverse proxy, edge IP allowlisting alone is not enforced inside the Django app; only enable `BREVO_WEBHOOK_TOKEN` using a high-entropy random secret kept strictly private between Brevo webhook settings and Render environment variables.
+
+
+---
+
+## 4. Stale `SENDING` Lock Recovery & Webhook Correlation Rules (Phase 2D)
+
+- **Timeout-Safe Stale Lock Recovery (`notifications/outbox.py`):**
+  - `get_stale_sending_cutoff()` sets the `SENDING` lock expiration floor to `max(STALE_SENDING_LOCK_MINUTES * 60, max(BREVO_API_TIMEOUT_SECONDS, GOOGLE_APPS_SCRIPT_OTP_TIMEOUT_SECONDS) + 60)` seconds so an active in-flight HTTP call with a longer timeout is never prematurely reclaimed by `retry_failed_emails` or concurrent dispatchers.
+  - Both `EmailOutbox` (`dispatch_email_outbox_entry`, `retry_eligible_email_outbox_entries`) and `RepairNotificationLog` (`dispatch_repair_notification_log`, `get_retryable_repair_notification_q`) share this boundary.
+- **Strict Webhook Outbox Correlation (`POST /api/notifications/webhooks/brevo/`):**
+  - In addition to fail-closed `BREVO_WEBHOOK_TOKEN` Bearer verification (constant-time compare) and idempotent `EmailWebhookEvent` deduplication, matching a callback to `EmailOutbox` requires **both** `provider_name='brevo'` **and** a non-empty case-insensitive `recipient_email` match matching the payload's `email` field.
+  - Callbacks with a missing/mismatched `email` or non-`brevo` outbox provider are recorded as `EmailWebhookEvent` rows (for auditability) and counted as `unmatched` without modifying `EmailOutbox` state.
+
+## 5. Production Email & Webhook Manual Verification Checklist
+
+Environment variable **names** required on Render (do not expose secrets):
+
+- Core Brevo Delivery: `EMAIL_DELIVERY_BACKEND`, `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, `BREVO_SENDER_NAME`, `BREVO_REPLY_TO_EMAIL` (optional), `BREVO_API_TIMEOUT_SECONDS`, `BREVO_WEBHOOK_TOKEN`
+- Recipients: `ORDER_NOTIFICATION_EMAILS`, `REPAIR_NOTIFICATION_EMAILS`
+- Emergency Rollback Fallback: `GOOGLE_APPS_SCRIPT_OTP_URL`, `GOOGLE_APPS_SCRIPT_OTP_SECRET`, `GOOGLE_APPS_SCRIPT_OTP_TIMEOUT_SECONDS` (switching `EMAIL_DELIVERY_BACKEND=apps_script` restores Apps Script without code changes)
+
+Manual live checks to perform after deploy:
+
+1. Request a login OTP in Email OTP fallback and confirm inbox delivery via verified `BREVO_SENDER_EMAIL`.
+2. Place a controlled test order (then cancel via Admin if needed) or transition a test repair appointment and verify:
+   - Customer confirmation reaches verified email only.
+   - Owner/staff alert reaches `ORDER_NOTIFICATION_EMAILS` / `REPAIR_NOTIFICATION_EMAILS`.
+   - `EmailOutbox` row transitions from `PENDING`/`SENDING` to `ACCEPTED_BY_PROVIDER` with `provider_name='brevo'` and `provider_message_id` populated.
+3. Verify Brevo webhook integration sends signed `Authorization: Bearer <BREVO_WEBHOOK_TOKEN>` callbacks for `delivered` / `hard_bounce` and updates `EmailOutbox` to `DELIVERED` without downgrading already delivered messages.
+4. Run `python manage.py retry_failed_emails --dry-run` (or `--limit 50`) in Render shell to confirm only `FAILED`/`PENDING`/stale `SENDING` rows are targeted (`ACCEPTED_BY_PROVIDER`, `DELIVERED`, and `UNKNOWN` remain untouched).

@@ -616,7 +616,7 @@ class ModelRepairPrice(BaseRepairPrice):
         ]
         constraints = [
             models.UniqueConstraint(
-                fields=['device_model', 'repair_category'],
+                fields=['device_model', 'repair_category', 'part_quality',],
                 condition=Q(is_available=True),
                 name='unique_active_model_repair_price',
             ),

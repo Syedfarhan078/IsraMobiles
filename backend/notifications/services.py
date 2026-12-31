@@ -68,7 +68,7 @@ def dispatch_customer_notification(
     return delivered
 
 
-def notify_order_status_changed(order, *, history_entry=None):
+def notify_order_status_changed(order, *, history_entry=None, is_auto_expired=False):
     """Create customer-safe notification on order status transitions (never for guests or internal notes)."""
     customer = getattr(order, 'customer', None)
     if customer is None or not getattr(customer, 'is_active', False):
@@ -79,8 +79,17 @@ def notify_order_status_changed(order, *, history_entry=None):
         return []
 
     notification_type, title_tmpl, default_msg_tmpl = spec
-    title = title_tmpl.format(order_number=order.order_number)
-    message = default_msg_tmpl.format(order_number=order.order_number)
+    if order.order_status == 'cancelled' and (
+        is_auto_expired or getattr(order, 'expired_at', None) is not None
+    ):
+        title = f'Order {order.order_number} expired & cancelled'
+        message = (
+            f'Payment was not completed within the checkout window for order {order.order_number}, '
+            'so the order expired and reserved stock has been released.'
+        )
+    else:
+        title = title_tmpl.format(order_number=order.order_number)
+        message = default_msg_tmpl.format(order_number=order.order_number)
 
     if (
         history_entry is not None
@@ -158,4 +167,45 @@ def notify_manual_upi_rejected(order, manual_payment):
         ),
         order=order,
         event_key=f'manual_upi_rejected:{order.id}:{submission_id}',
+    )
+
+
+def notify_late_payment_reconciliation(order, *, source_key=''):
+    """Notify customer neutrally when a late payment arrives after expiry or cancellation."""
+    customer = getattr(order, 'customer', None)
+    if customer is None or not getattr(customer, 'is_active', False):
+        return []
+
+    safe_key = str(source_key or 'late').strip()[:40]
+    return dispatch_customer_notification(
+        customer=customer,
+        notification_type=Notification.NotificationType.PAYMENT_RECONCILIATION_REQUIRED,
+        title=f'Payment under review for order {order.order_number}',
+        message=(
+            f'We received a late payment confirmation for order {order.order_number} '
+            'after the order had already expired or been cancelled. Our shop team is '
+            'reviewing it and will coordinate refund or next steps.'
+        ),
+        order=order,
+        event_key=f'payment_reconciliation:{order.id}:{safe_key}',
+    )
+
+
+def notify_payment_outcome_unknown(order, attempt):
+    """Notify customer neutrally when gateway confirmation timed out and state is under check."""
+    customer = getattr(order, 'customer', None)
+    if customer is None or not getattr(customer, 'is_active', False):
+        return []
+
+    attempt_id = getattr(attempt, 'id', None) or 'unknown'
+    return dispatch_customer_notification(
+        customer=customer,
+        notification_type=Notification.NotificationType.PAYMENT_OUTCOME_UNKNOWN,
+        title=f'Payment confirmation pending for {order.order_number}',
+        message=(
+            f'Confirmation from our payment provider timed out for order {order.order_number}. '
+            'Do not pay twice right away — check your order status or wait for confirmation.'
+        ),
+        order=order,
+        event_key=f'payment_unknown:{order.id}:{attempt_id}',
     )

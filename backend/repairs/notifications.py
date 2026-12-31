@@ -82,9 +82,10 @@ def get_repair_staff_emails():
 
 def get_verified_customer_email(appointment):
     """
-    Return the OTP-verified email address for an active customer account.
+    Return the verified email address for an active customer account.
 
-    Never reads unverified inputs or falls back to `user.email` when `Customer.email` is empty.
+    Never reads unverified inputs, ignores unverified Customer emails,
+    and never falls back to `user.email`.
     """
     customer = getattr(appointment, 'customer', None)
     if customer is None or not getattr(customer, 'is_active', False):
@@ -93,7 +94,7 @@ def get_verified_customer_email(appointment):
     if user is None or not getattr(user, 'is_active', False):
         return ''
 
-    cleaned = str(getattr(customer, 'email', '') or '').strip().lower()
+    cleaned = customer.get_verified_email()
     if not cleaned:
         return ''
     try:
@@ -596,8 +597,10 @@ def dispatch_repair_notification_log(
 
     Never deletes or re-sends historical SENT logs, and never raises back to callers.
     """
+    from notifications.outbox import get_stale_sending_cutoff
+
     now = timezone.now()
-    stale_cutoff = now - timedelta(minutes=STALE_SENDING_LOCK_MINUTES)
+    stale_cutoff = get_stale_sending_cutoff(now=now, lock_minutes=STALE_SENDING_LOCK_MINUTES)
 
     with transaction.atomic():
         log_obj = (
@@ -734,7 +737,9 @@ def retry_repair_notification_log(log_id):
 
 def get_retryable_repair_notification_q(now=None):
     """Return a Q filter matching failed logs or abandoned stale SENDING locks."""
-    stale_cutoff = (now or timezone.now()) - timedelta(minutes=STALE_SENDING_LOCK_MINUTES)
+    from notifications.outbox import get_stale_sending_cutoff
+
+    stale_cutoff = get_stale_sending_cutoff(now=now, lock_minutes=STALE_SENDING_LOCK_MINUTES)
     return (
         Q(status=RepairNotificationLog.DeliveryStatus.FAILED)
         | Q(

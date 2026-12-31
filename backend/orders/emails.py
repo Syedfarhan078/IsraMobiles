@@ -2,6 +2,7 @@ import html
 import logging
 import os
 import re
+from decimal import Decimal
 from django.conf import settings
 from django.db import transaction
 from notifications.email_providers import EmailProviderPermanentError
@@ -79,12 +80,36 @@ _CUSTOMER_LIFECYCLE_CONTENT = {
             'Hi {customer_name}, we could not match your submitted UPI payment reference for order {order_number} with our merchant statement yet. Open your order page to submit a valid reference or check payment details.'
         ),
     },
+    'late_payment_reconciliation': {
+        'eyebrow': 'ISRA MOBILES // PAYMENT REVIEW IN PROGRESS',
+        'subject': 'ISRA MOBILES — Payment Received After Cancellation / Expiry ({order_number})',
+        'heading': 'Payment received — manual review in progress',
+        'intro': (
+            'Hi {customer_name}, we recorded a late payment confirmation for order {order_number} '
+            'after the order had already expired or been cancelled. Because the order was closed and '
+            'reserved stock was released, it cannot be automatically shipped or confirmed. Our team is '
+            'reviewing this payment and will coordinate refund or next steps with you.'
+        ),
+    },
+    'payment_outcome_unknown': {
+        'eyebrow': 'ISRA MOBILES // PAYMENT CONFIRMATION PENDING',
+        'subject': 'ISRA MOBILES — Payment Confirmation Pending ({order_number})',
+        'heading': 'Payment confirmation timed out — check before retrying',
+        'intro': (
+            'Hi {customer_name}, a gateway timeout occurred while communicating with Razorpay for order '
+            '{order_number}. Please check your order status in My Orders before paying again so you are '
+            'never charged twice.'
+        ),
+    },
 }
 
 OWNER_ALERT_EVENTS = (
     'order_placed',
     'payment_captured',
     'upi_utr_submitted',
+    'order_cancelled',
+    'late_payment_reconciliation',
+    'payment_outcome_unknown',
 )
 
 CUSTOMER_SUPPRESSED_EVENTS = (
@@ -95,6 +120,8 @@ PAYMENT_EVENTS = (
     'payment_captured',
     'upi_utr_submitted',
     'upi_payment_rejected',
+    'late_payment_reconciliation',
+    'payment_outcome_unknown',
 )
 
 
@@ -116,13 +143,19 @@ def get_shop_owner_emails():
 
 
 def get_customer_order_email(order):
-    direct_email = (getattr(order, 'customer_email', '') or '').strip()
-    if direct_email:
-        return direct_email
+    """Return a customer email only when the owning Customer account holds a verified email."""
+    direct_email = (getattr(order, 'customer_email', '') or '').strip().lower()
     customer = getattr(order, 'customer', None)
-    if customer is not None and getattr(customer, 'email', None):
-        return str(customer.email).strip()
-    return ''
+    if customer is not None:
+        if not getattr(customer, 'is_active', False):
+            return ''
+        verified = customer.get_verified_email()
+        if not verified:
+            return ''
+        if direct_email:
+            return direct_email
+        return verified
+    return direct_email
 
 
 def _format_variant_summary(item):
@@ -157,6 +190,7 @@ def _build_fulfilment_lines(order):
         map_url = (getattr(settings, 'STORE_PICKUP_MAP_URL', '') or '').strip()
         if map_url:
             lines.append(('Store Map (Google Maps)', map_url))
+        lines.append(('Delivery Charge', 'Rs. 0.00 (Store Pickup)'))
         return lines
 
     address_parts = [
@@ -169,6 +203,15 @@ def _build_fulfilment_lines(order):
         ('Fulfilment Method', 'Home Delivery'),
         ('Delivery Address', full_address or '—'),
     ]
+    if (order.delivery_zone_name or '').strip():
+        lines.append(('Delivery Zone', order.delivery_zone_name.strip()))
+    if order.delivery_charge is not None:
+        charge_label = (
+            'Rs. 0.00 (Free Delivery)'
+            if order.delivery_charge == Decimal('0.00')
+            else f'Rs. {order.delivery_charge:.2f}'
+        )
+        lines.append(('Delivery Charge', charge_label))
     if (order.delivery_instructions or '').strip():
         lines.append(('Delivery Instructions', order.delivery_instructions.strip()))
     return lines
@@ -316,15 +359,20 @@ def build_owner_order_email(order, *, event='order_placed', extra_rows=None):
     items = list(order.items.all())
     is_paid_event = event == 'payment_captured'
     is_utr_event = event == 'upi_utr_submitted'
+    is_cancel_event = event == 'order_cancelled'
+    is_reconcile_event = event == 'late_payment_reconciliation'
 
     if is_paid_event:
+        eyebrow = 'ISRA MOBILES // PAYMENT PAID ALERT'
         status_tag = 'Online Payment Paid'
         subject = f'[New Order · {status_tag}] {order.order_number} · Rs. {order.total:.2f}'
         intro = (
             f'Payment was verified for order {order.order_number}. '
             'Please review fulfilment details below.'
         )
+        heading = f'New order paid ({order.order_number})'
     elif is_utr_event:
+        eyebrow = 'ISRA MOBILES // UPI VERIFICATION ALERT'
         status_tag = 'UPI UTR Submitted · Check Merchant App'
         subject = f'[Action Required · {status_tag}] {order.order_number} · Rs. {order.total:.2f}'
         intro = (
@@ -332,25 +380,48 @@ def build_owner_order_email(order, *, event='order_placed', extra_rows=None):
             f'{order.order_number}. Please verify the actual incoming credit of Rs. {order.total:.2f} '
             'in your merchant account before approving in Django Admin.'
         )
+        heading = f'UPI UTR verification needed ({order.order_number})'
+    elif is_cancel_event:
+        eyebrow = 'ISRA MOBILES // ORDER CANCELLED ALERT'
+        subject = f'[Order Cancelled] {order.order_number} · Rs. {order.total:.2f}'
+        intro = (
+            f'Order {order.order_number} for {order.customer_name} was cancelled. '
+            'Any active stock reservation has been released.'
+        )
+        heading = f'Order cancelled ({order.order_number})'
+    elif is_reconcile_event:
+        eyebrow = 'ISRA MOBILES // URGENT RECONCILIATION ALERT'
+        subject = f'[URGENT · Late Payment Reconciliation] {order.order_number} · Rs. {order.total:.2f}'
+        intro = (
+            f'A late payment confirmation was received for order {order.order_number} AFTER '
+            'the order had already expired or been cancelled. Order stays Cancelled and stock stays '
+            'Released — please review in Django Admin to handle refund or replacement order.'
+        )
+        heading = f'Late payment reconciliation required ({order.order_number})'
+    elif event == 'payment_outcome_unknown':
+        eyebrow = 'ISRA MOBILES // PAYMENT OUTCOME UNKNOWN'
+        subject = f'[Check Required · Payment Outcome Unknown] {order.order_number} · Rs. {order.total:.2f}'
+        intro = (
+            f'Razorpay HTTP communication timed out for order {order.order_number}. '
+            'Do not ship or duplicate charges until checking PaymentAttempt / Razorpay Dashboard.'
+        )
+        heading = f'Payment outcome unknown ({order.order_number})'
     else:
+        eyebrow = 'ISRA MOBILES // NEW ORDER ALERT'
         status_tag = order.get_fulfilment_method_display()
         subject = f'[New Order · {status_tag}] {order.order_number} · Rs. {order.total:.2f}'
         intro = (
             f'A new {order.get_fulfilment_method_display().lower()} order was placed by '
             f'{order.customer_name}.'
         )
-
-    heading = (
-        f'UPI UTR verification needed ({order.order_number})'
-        if is_utr_event
-        else f'New order received ({order.order_number})'
-    )
+        heading = f'New order received ({order.order_number})'
 
     detail_rows = [
         ('Order Number', order.order_number),
         ('Customer Name', order.customer_name),
         ('Customer Mobile', f'+91 {order.customer_mobile}'),
         ('Customer Email', get_customer_order_email(order) or 'Not provided'),
+        ('Order Status', order.get_order_status_display()),
         ('Payment Method', order.get_payment_method_display()),
         ('Payment Status', order.get_payment_status_display()),
         *[tuple(row) for row in (extra_rows or [])],
@@ -367,7 +438,7 @@ def build_owner_order_email(order, *, event='order_placed', extra_rows=None):
             order=order,
         ),
         'html': _render_order_html(
-            eyebrow='ISRA MOBILES // NEW ORDER ALERT',
+            eyebrow=eyebrow,
             heading=heading,
             intro=intro,
             order=order,

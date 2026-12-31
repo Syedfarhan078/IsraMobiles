@@ -3,6 +3,8 @@ import hashlib
 import hmac
 import json
 import re
+import socket
+from http.client import IncompleteRead
 from abc import ABC, abstractmethod
 from urllib import error as urllib_error
 from urllib import request as urllib_request
@@ -17,6 +19,10 @@ class PaymentConfigurationError(Exception):
 
 class PaymentGatewayError(Exception):
     """Raised when communicating with the external payment gateway fails."""
+
+
+class PaymentGatewayTimeoutError(PaymentGatewayError):
+    """Raised when a gateway HTTP request times out or disconnects ambiguously."""
 
 
 class SignatureVerificationError(Exception):
@@ -62,6 +68,10 @@ class PaymentGateway(ABC):
     def fetch_payment(self, gateway_payment_id):
         """Fetch authoritative payment state from the remote gateway."""
 
+    def fetch_order_payments(self, gateway_order_id):
+        """Fetch payment collection associated with a remote gateway order ID."""
+        raise NotImplementedError
+
     @abstractmethod
     def verify_checkout_signature(self, *, gateway_order_id, gateway_payment_id, signature):
         """Verify checkout callback HMAC signature using constant-time comparison."""
@@ -98,6 +108,10 @@ class RazorpayGateway(PaymentGateway):
             else webhook_secret
         ).strip()
 
+        self.timeout_seconds = max(
+            1,
+            int(getattr(settings, 'RAZORPAY_API_TIMEOUT_SECONDS', 15) or 15),
+        )
         if require_api_keys:
             if not getattr(settings, 'RAZORPAY_ENABLED', False):
                 raise PaymentConfigurationError(
@@ -156,8 +170,26 @@ class RazorpayGateway(PaymentGateway):
                     description = str(err_desc)[:200]
             except (ValueError, AttributeError):
                 pass
+            if exc.code in (408, 504):
+                raise PaymentGatewayTimeoutError(
+                    'Payment gateway request timed out before returning a final outcome.'
+                ) from exc
             raise PaymentGatewayError(description) from exc
-        except (urllib_error.URLError, TimeoutError, ValueError) as exc:
+        except (TimeoutError, socket.timeout, IncompleteRead) as exc:
+            raise PaymentGatewayTimeoutError(
+                'Communication with Razorpay timed out; payment status may still be processing.'
+            ) from exc
+        except urllib_error.URLError as exc:
+            reason = getattr(exc, 'reason', None)
+            reason_text = str(reason or exc).lower()
+            if isinstance(reason, (TimeoutError, socket.timeout)) or 'timed out' in reason_text:
+                raise PaymentGatewayTimeoutError(
+                    'Communication with Razorpay timed out; payment status may still be processing.'
+                ) from exc
+            raise PaymentGatewayError(
+                'Unable to communicate with Razorpay right now. Please try again.'
+            ) from exc
+        except ValueError as exc:
             raise PaymentGatewayError(
                 'Unable to communicate with Razorpay right now. Please try again.'
             ) from exc
@@ -180,6 +212,14 @@ class RazorpayGateway(PaymentGateway):
         if not _GATEWAY_ID_REGEX.fullmatch(cleaned_id):
             raise PaymentGatewayError('Gateway payment ID format is invalid.')
         return self._request_json('GET', f'/payments/{cleaned_id}')
+
+    def fetch_order_payments(self, gateway_order_id):
+        cleaned_id = str(gateway_order_id or '').strip()
+        if not cleaned_id:
+            raise PaymentGatewayError('Gateway order ID is required.')
+        if not _GATEWAY_ID_REGEX.fullmatch(cleaned_id):
+            raise PaymentGatewayError('Gateway order ID format is invalid.')
+        return self._request_json('GET', f'/orders/{cleaned_id}/payments')
 
     def verify_checkout_signature(self, *, gateway_order_id, gateway_payment_id, signature):
         if not gateway_order_id or not gateway_payment_id or not signature:

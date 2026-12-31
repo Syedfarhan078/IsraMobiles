@@ -23,6 +23,22 @@ STALE_SENDING_LOCK_MINUTES = 5
 MAX_EMAIL_RETRY_ATTEMPTS = 5
 MAX_BACKOFF_MINUTES = 60
 
+
+def get_stale_sending_cutoff(*, now=None, lock_minutes=None):
+    """Return cutoff timestamp so active sends within provider timeout are not reclaimed."""
+    current = now or timezone.now()
+    minutes = STALE_SENDING_LOCK_MINUTES if lock_minutes is None else max(1, int(lock_minutes))
+    try:
+        brevo_timeout = max(0, int(getattr(settings, 'BREVO_API_TIMEOUT_SECONDS', 10) or 0))
+    except (TypeError, ValueError):
+        brevo_timeout = 10
+    try:
+        apps_timeout = max(0, int(getattr(settings, 'GOOGLE_APPS_SCRIPT_OTP_TIMEOUT_SECONDS', 10) or 0))
+    except (TypeError, ValueError):
+        apps_timeout = 10
+    min_seconds = max(minutes * 60, max(brevo_timeout, apps_timeout) + 60)
+    return current - timedelta(seconds=min_seconds)
+
 _INELIGIBLE_TERMINAL_STATUSES = (
     EmailOutbox.Status.ACCEPTED_BY_PROVIDER,
     EmailOutbox.Status.DELIVERED,
@@ -166,7 +182,7 @@ def dispatch_email_outbox_entry(
     strictly outside open DB transactions, and record the resulting delivery state.
     """
     now = timezone.now()
-    stale_cutoff = now - timedelta(minutes=STALE_SENDING_LOCK_MINUTES)
+    stale_cutoff = get_stale_sending_cutoff(now=now)
 
     claimed = False
     rendered_payload = None
@@ -374,7 +390,7 @@ def dispatch_email_outbox_entries(entry_ids, *, provider_resolver=None):
 
 def retry_eligible_email_outbox_entries(*, limit: int = 50, ignore_backoff: bool = False):
     now = timezone.now()
-    stale_cutoff = now - timedelta(minutes=STALE_SENDING_LOCK_MINUTES)
+    stale_cutoff = get_stale_sending_cutoff(now=now)
 
     failed_filter = Q(
         status=EmailOutbox.Status.FAILED,

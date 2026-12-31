@@ -23,6 +23,8 @@ class Customer(models.Model):
         blank=True,
         db_index=True,
     )
+    is_email_verified = models.BooleanField(default=False, db_index=True)
+    email_verified_at = models.DateTimeField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
@@ -33,6 +35,15 @@ class Customer(models.Model):
 
     def __str__(self):
         return self.email or self.mobile_number or f'Customer#{self.pk}'
+
+    @property
+    def has_verified_email(self):
+        return bool(self.email and self.is_email_verified)
+
+    def get_verified_email(self):
+        if not self.is_active or not self.is_email_verified or not self.email:
+            return ''
+        return str(self.email).strip().lower()
 
     @classmethod
     def get_or_create_for_mobile(cls, mobile_number):
@@ -66,8 +77,9 @@ class Customer(models.Model):
             return customer, True
 
     @classmethod
-    def get_or_create_for_email(cls, email):
+    def get_or_create_for_email(cls, email, *, is_verified=True):
         normalized_email = str(email or '').strip().lower()
+        now = timezone.now()
         with transaction.atomic():
             existing = (
                 cls.objects
@@ -76,9 +88,17 @@ class Customer(models.Model):
                 .first()
             )
             if existing is not None:
+                fields_to_update = []
                 if existing.email != normalized_email:
                     existing.email = normalized_email
-                    existing.save(update_fields=['email', 'updated_at'])
+                    fields_to_update.append('email')
+                if is_verified and not existing.is_email_verified:
+                    existing.is_email_verified = True
+                    existing.email_verified_at = existing.email_verified_at or now
+                    fields_to_update.extend(['is_email_verified', 'email_verified_at'])
+                if fields_to_update:
+                    fields_to_update.append('updated_at')
+                    existing.save(update_fields=fields_to_update)
                 return existing, False
 
             User = get_user_model()
@@ -97,6 +117,8 @@ class Customer(models.Model):
             customer = cls.objects.create(
                 user=user,
                 email=normalized_email,
+                is_email_verified=bool(is_verified),
+                email_verified_at=now if is_verified else None,
                 mobile_number=None,
                 is_active=True,
             )
@@ -167,3 +189,51 @@ class EmailOTP(models.Model):
 
     def __str__(self):
         return f'EmailOTP({self.email}, used={self.is_used}, invalidated={self.is_invalidated})'
+
+
+class CustomerGoogleIdentity(models.Model):
+    """Stores a customer's cryptographically verified Google Sign-In subject (`sub`)."""
+
+    class Provider(models.TextChoices):
+        GOOGLE = 'google', 'Google'
+
+    customer = models.ForeignKey(
+        Customer,
+        on_delete=models.CASCADE,
+        related_name='google_identities',
+    )
+    provider = models.CharField(
+        max_length=24,
+        choices=Provider.choices,
+        default=Provider.GOOGLE,
+    )
+    provider_subject = models.CharField(max_length=255, db_index=True)
+    email_at_linking = models.EmailField(max_length=254)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(
+                fields=['provider', 'provider_subject'],
+                name='cust_google_prov_sub_idx',
+            ),
+            models.Index(
+                fields=['email_at_linking'],
+                name='cust_google_email_idx',
+            ),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['provider', 'provider_subject'],
+                name='cust_google_unique_subject',
+            ),
+            models.UniqueConstraint(
+                fields=['customer', 'provider'],
+                name='cust_google_unique_cust_prov',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.provider}:{self.customer_id} ({self.email_at_linking})'

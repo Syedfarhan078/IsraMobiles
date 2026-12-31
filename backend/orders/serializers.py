@@ -1,18 +1,107 @@
 from datetime import timedelta
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 from catalogue.models import ProductVariant
 from core.validators import normalize_indian_mobile, validate_indian_pin_code
 from inventory.services import reserve_stock_for_order
 from payments.gateway import is_razorpay_configured
 from payments.serializers import ManualUPIPaymentSafeSerializer
 from payments.services import get_safe_merchant_upi_config, is_upi_qr_configured
+from .delivery import calculate_delivery_quote
 from .emails import queue_order_email_notifications
+from .idempotency import (
+    ConflictAPIException,
+    acquire_idempotency_transaction_lock,
+    compute_order_request_hash,
+    hashes_match,
+    merge_order_item_requests,
+)
+from .lifecycle import evaluate_customer_cancellation, get_order_payment_flags
 from .models import Order, OrderItem, OrderStatusHistory
+
+
+class _OrderLifecycleReadFieldsMixin(serializers.Serializer):
+    """Reusable customer-safe lifecycle, expiry, and payment-reconciliation read fields."""
+
+    is_expired = serializers.SerializerMethodField()
+    can_cancel = serializers.SerializerMethodField()
+    payment_reconciliation_required = serializers.SerializerMethodField()
+    payment_reconciliation_status = serializers.SerializerMethodField()
+    payment_outcome_unknown = serializers.SerializerMethodField()
+
+    def get_is_expired(self, obj):
+        return bool(getattr(obj, 'expired_at', None))
+
+    def get_can_cancel(self, obj):
+        allowed, _, _ = evaluate_customer_cancellation(obj)
+        return allowed
+
+    def get_payment_reconciliation_required(self, obj):
+        return bool(get_order_payment_flags(obj)['has_unresolved_recovery'])
+
+    def get_payment_reconciliation_status(self, obj):
+        flags = get_order_payment_flags(obj)
+        if flags['has_unresolved_recovery']:
+            return 'pending_review'
+        if flags['has_resolved_recovery']:
+            return 'resolved'
+        return ''
+
+    def get_payment_outcome_unknown(self, obj):
+        return bool(get_order_payment_flags(obj)['has_unknown_attempt'])
+
+
+class OrderCancelInputSerializer(serializers.Serializer):
+    reason = serializers.CharField(
+        max_length=180,
+        required=False,
+        allow_blank=True,
+        default='',
+    )
+
+    def validate_reason(self, value):
+        return ' '.join(str(value or '').split())
+
+
+SHOP_TIMEZONE = ZoneInfo('Asia/Kolkata')
+
+
+def get_shop_now(now=None):
+    current = now if now is not None else timezone.now()
+    if timezone.is_naive(current):
+        current = timezone.make_aware(current, timezone.get_current_timezone())
+    return current.astimezone(SHOP_TIMEZONE)
+
+
+def validate_store_pickup_schedule(pickup_date, pickup_time, now=None):
+    """Validate required store pickup date and time in Asia/Kolkata."""
+    errors = {}
+    shop_now = get_shop_now(now)
+    shop_today = shop_now.date()
+    shop_current_hm = shop_now.time().replace(second=0, microsecond=0)
+
+    if pickup_date is None:
+        errors['pickup_date'] = 'Please select a pickup / store visit date.'
+    elif pickup_date < shop_today:
+        errors['pickup_date'] = 'Pickup / store visit date cannot be in the past.'
+
+    if pickup_time is None:
+        errors['pickup_time'] = 'Please select a preferred store pickup timing.'
+    elif pickup_date is not None and pickup_date == shop_today:
+        selected_hm = pickup_time.replace(second=0, microsecond=0)
+        if selected_hm <= shop_current_hm:
+            errors['pickup_time'] = (
+                'Selected pickup timing has already passed today (IST). '
+                'Please choose an upcoming time.'
+            )
+
+    return errors
 
 
 def resolve_product_image_url(product, request=None):
@@ -34,6 +123,14 @@ class OrderItemInputSerializer(serializers.Serializer):
     variant_id = serializers.IntegerField(min_value=1)
     product_id = serializers.IntegerField(min_value=1, required=False)
     quantity = serializers.IntegerField(min_value=1, max_value=99)
+    expected_unit_price = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=Decimal('0.00'),
+        required=False,
+        allow_null=True,
+        default=None,
+    )
 
 
 class OrderItemSerializer(serializers.ModelSerializer):
@@ -54,7 +151,7 @@ class OrderItemSerializer(serializers.ModelSerializer):
         ]
 
 
-class OrderSerializer(serializers.ModelSerializer):
+class OrderSerializer(_OrderLifecycleReadFieldsMixin, serializers.ModelSerializer):
     items = OrderItemSerializer(many=True, read_only=True)
     fulfilment_method_display = serializers.CharField(
         source='get_fulfilment_method_display',
@@ -99,6 +196,8 @@ class OrderSerializer(serializers.ModelSerializer):
             'subtotal',
             'delivery_charge',
             'delivery_charge_configured',
+            'delivery_zone_name',
+            'delivery_zone_snapshot',
             'total',
             'order_status',
             'order_status_display',
@@ -107,6 +206,14 @@ class OrderSerializer(serializers.ModelSerializer):
             'payment_method',
             'payment_method_display',
             'payment_expires_at',
+            'is_expired',
+            'can_cancel',
+            'cancellation_reason',
+            'cancelled_at',
+            'expired_at',
+            'payment_reconciliation_required',
+            'payment_reconciliation_status',
+            'payment_outcome_unknown',
             'latest_manual_upi',
             'merchant_upi_qr',
             'items',
@@ -154,7 +261,7 @@ class MyOrderItemSerializer(serializers.ModelSerializer):
         ]
 
 
-class MyOrderListSerializer(serializers.ModelSerializer):
+class MyOrderListSerializer(_OrderLifecycleReadFieldsMixin, serializers.ModelSerializer):
     fulfilment_method_display = serializers.CharField(
         source='get_fulfilment_method_display',
         read_only=True,
@@ -181,14 +288,20 @@ class MyOrderListSerializer(serializers.ModelSerializer):
             'created_at',
             'order_status',
             'order_status_display',
+            'is_expired',
+            'can_cancel',
             'payment_status',
             'payment_status_display',
+            'payment_reconciliation_required',
+            'payment_reconciliation_status',
             'payment_method',
             'payment_method_display',
             'fulfilment_method',
             'fulfilment_method_display',
+            'delivery_zone_name',
             'pickup_date',
             'pickup_time',
+            'payment_outcome_unknown',
             'total',
             'item_count',
             'item_summary',
@@ -238,7 +351,7 @@ class CustomerOrderStatusHistorySerializer(serializers.ModelSerializer):
         return ''
 
 
-class MyOrderDetailSerializer(serializers.ModelSerializer):
+class MyOrderDetailSerializer(_OrderLifecycleReadFieldsMixin, serializers.ModelSerializer):
     items = MyOrderItemSerializer(many=True, read_only=True)
     status_history = CustomerOrderStatusHistorySerializer(many=True, read_only=True)
     fulfilment_method_display = serializers.CharField(
@@ -284,6 +397,8 @@ class MyOrderDetailSerializer(serializers.ModelSerializer):
             'subtotal',
             'delivery_charge',
             'delivery_charge_configured',
+            'delivery_zone_name',
+            'delivery_zone_snapshot',
             'total',
             'order_status',
             'order_status_display',
@@ -292,6 +407,14 @@ class MyOrderDetailSerializer(serializers.ModelSerializer):
             'payment_method',
             'payment_method_display',
             'payment_expires_at',
+            'is_expired',
+            'can_cancel',
+            'cancellation_reason',
+            'cancelled_at',
+            'expired_at',
+            'payment_reconciliation_required',
+            'payment_reconciliation_status',
+            'payment_outcome_unknown',
             'latest_manual_upi',
             'merchant_upi_qr',
             'items',
@@ -331,8 +454,7 @@ class OrderCreateSerializer(serializers.Serializer):
     )
     payment_method = serializers.ChoiceField(
         choices=Order.PaymentMethod.choices,
-        required=False,
-        default=Order.PaymentMethod.PAY_ON_DELIVERY,
+        required=True,
     )
     building_details = serializers.CharField(
         max_length=200,
@@ -391,6 +513,14 @@ class OrderCreateSerializer(serializers.Serializer):
         allow_blank=True,
         default='',
     )
+    expected_total = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=Decimal('0.00'),
+        required=False,
+        allow_null=True,
+        default=None,
+    )
 
     items = OrderItemInputSerializer(many=True, allow_empty=False)
 
@@ -407,6 +537,14 @@ class OrderCreateSerializer(serializers.Serializer):
         return value.strip() if value else ''
 
     def validate_payment_method(self, value):
+        if value == Order.PaymentMethod.PAY_ON_DELIVERY:
+            raise serializers.ValidationError(
+                'Pay on Delivery is no longer available. Please choose Razorpay Online Payment or PhonePe / UPI QR.'
+            )
+        if value not in (Order.PaymentMethod.RAZORPAY, Order.PaymentMethod.UPI_QR):
+            raise serializers.ValidationError(
+                'Please select a supported online payment method (Razorpay or PhonePe / UPI QR).'
+            )
         if value == Order.PaymentMethod.RAZORPAY and not is_razorpay_configured():
             raise serializers.ValidationError(
                 'Online payment is currently unavailable. Please choose another payment method.'
@@ -417,7 +555,31 @@ class OrderCreateSerializer(serializers.Serializer):
             )
         return value
 
+    def _resolve_active_customer(self):
+        customer = self.context.get('customer')
+        if customer is None:
+            request = self.context.get('request')
+            user = getattr(request, 'user', None)
+            if (
+                user is not None
+                and getattr(user, 'is_authenticated', False)
+                and getattr(user, 'is_active', False)
+            ):
+                candidate = getattr(user, 'customer', None)
+                if candidate is not None and candidate.is_active:
+                    customer = candidate
+        if (
+            customer is None
+            or not customer.is_active
+            or not customer.user.is_active
+        ):
+            raise PermissionDenied(
+                'An active signed-in customer account is required to place an order.'
+            )
+        return customer
+
     def validate(self, attrs):
+        authenticated_customer = self._resolve_active_customer()
         fulfilment_method = attrs['fulfilment_method']
         errors = {}
 
@@ -463,11 +625,34 @@ class OrderCreateSerializer(serializers.Serializer):
             ):
                 attrs[field_name] = ''
 
-            pickup_date = attrs.get('pickup_date')
-            if pickup_date is not None and pickup_date < timezone.localdate():
-                errors['pickup_date'] = 'Pickup / store visit date cannot be in the past.'
-
             attrs['pickup_note'] = (attrs.get('pickup_note') or '').strip()
+            pickup_date = attrs.get('pickup_date')
+            pickup_time = attrs.get('pickup_time')
+
+            is_exact_idempotent_replay = False
+            idempotency_key = self.context.get('idempotency_key')
+            if idempotency_key:
+                existing = Order.objects.filter(
+                    customer=authenticated_customer,
+                    idempotency_key=idempotency_key,
+                ).first()
+                if existing is not None:
+                    merged_items = merge_order_item_requests(attrs['items'])
+                    candidate_hash = compute_order_request_hash(
+                        authenticated_customer.pk,
+                        attrs,
+                        merged_items,
+                    )
+                    if hashes_match(existing.idempotency_request_hash, candidate_hash):
+                        is_exact_idempotent_replay = True
+                    else:
+                        raise ConflictAPIException({
+                            'detail': 'This Idempotency-Key was already used for a different order request.',
+                            'code': 'idempotency_conflict',
+                        })
+
+            if not is_exact_idempotent_replay:
+                errors.update(validate_store_pickup_schedule(pickup_date, pickup_time))
 
         if errors:
             raise serializers.ValidationError(errors)
@@ -477,38 +662,46 @@ class OrderCreateSerializer(serializers.Serializer):
     def create(self, validated_data):
         raw_items = validated_data.pop('items')
         request = self.context.get('request')
-        authenticated_customer = self.context.get('customer')
+        authenticated_customer = self._resolve_active_customer()
+        idempotency_key = self.context.get('idempotency_key')
 
-        # Merge quantities if the same variant appears more than once in the request
-        merged_items = {}
-        for item in raw_items:
-            variant_id = item['variant_id']
-            product_id = item.get('product_id')
-            qty = item['quantity']
-
-            if variant_id in merged_items:
-                existing = merged_items[variant_id]
-                if (
-                    product_id is not None
-                    and existing['product_id'] is not None
-                    and existing['product_id'] != product_id
-                ):
-                    raise serializers.ValidationError({
-                        'items': 'Conflicting product IDs provided for the same variant.'
-                    })
-                existing['quantity'] += qty
-                if existing['product_id'] is None:
-                    existing['product_id'] = product_id
-            else:
-                merged_items[variant_id] = {
-                    'variant_id': variant_id,
-                    'product_id': product_id,
-                    'quantity': qty,
-                }
-
+        merged_items = merge_order_item_requests(raw_items)
+        request_hash = (
+            compute_order_request_hash(
+                authenticated_customer.pk,
+                validated_data,
+                merged_items,
+            )
+            if idempotency_key
+            else ''
+        )
+        expected_total = validated_data.pop('expected_total', None)
         variant_ids = sorted(merged_items.keys())
 
         with transaction.atomic():
+            if idempotency_key:
+                acquire_idempotency_transaction_lock(
+                    authenticated_customer.pk,
+                    idempotency_key,
+                )
+                existing_order = (
+                    Order.objects
+                    .filter(
+                        customer=authenticated_customer,
+                        idempotency_key=idempotency_key,
+                    )
+                    .prefetch_related('items', 'status_history', 'manual_upi_payments')
+                    .first()
+                )
+                if existing_order is not None:
+                    if hashes_match(existing_order.idempotency_request_hash, request_hash):
+                        self.context['idempotent_replay'] = True
+                        return existing_order
+                    raise ConflictAPIException({
+                        'detail': 'This Idempotency-Key was already used for a different order request.',
+                        'code': 'idempotency_conflict',
+                    })
+
             variants = (
                 ProductVariant.objects
                 .select_for_update()
@@ -521,6 +714,7 @@ class OrderCreateSerializer(serializers.Serializer):
 
             order_items_to_create = []
             subtotal = Decimal('0.00')
+            price_changes = []
 
             for variant_id, item_req in merged_items.items():
                 variant = variants_by_id.get(variant_id)
@@ -549,7 +743,21 @@ class OrderCreateSerializer(serializers.Serializer):
                     })
 
                 # Always price items from PostgreSQL, ignoring any client-supplied prices
-                unit_price = variant.price
+                unit_price = variant.price.quantize(Decimal('0.01'))
+                expected_unit_price = item_req.get('expected_unit_price')
+                if (
+                    expected_unit_price is not None
+                    and expected_unit_price.quantize(Decimal('0.01')) != unit_price
+                ):
+                    price_changes.append({
+                        'product_id': variant.product_id,
+                        'variant_id': variant.id,
+                        'product_name': variant.product.name,
+                        'variant_sku': variant.sku,
+                        'expected_unit_price': str(expected_unit_price.quantize(Decimal('0.01'))),
+                        'current_unit_price': str(unit_price),
+                    })
+
                 quantity = item_req['quantity']
                 line_subtotal = (unit_price * quantity).quantize(Decimal('0.01'))
                 subtotal += line_subtotal
@@ -575,16 +783,57 @@ class OrderCreateSerializer(serializers.Serializer):
             subtotal = subtotal.quantize(Decimal('0.01'))
             fulfilment_method = validated_data['fulfilment_method']
 
+            quote = calculate_delivery_quote(
+                fulfilment_method=fulfilment_method,
+                pin_code=validated_data.get('pin_code', ''),
+                subtotal=subtotal,
+            )
+            if not quote['serviceable']:
+                raise serializers.ValidationError({
+                    'pin_code': quote['message'],
+                })
+
+            delivery_charge = quote['delivery_charge']
+            delivery_zone_name = quote['zone_name']
+            delivery_zone_snapshot = quote['snapshot']
             if fulfilment_method == Order.FulfilmentMethod.STORE_PICKUP:
-                delivery_charge = Decimal('0.00')
                 pickup_location = getattr(settings, 'STORE_PICKUP_LOCATION', '')
             else:
-                delivery_charge = getattr(settings, 'DELIVERY_CHARGE', None)
                 pickup_location = ''
 
             total = (
                 subtotal + (delivery_charge or Decimal('0.00'))
             ).quantize(Decimal('0.01'))
+
+            expected_total_decimal = (
+                expected_total.quantize(Decimal('0.01'))
+                if expected_total is not None
+                else None
+            )
+            if price_changes or (
+                expected_total_decimal is not None and expected_total_decimal != total
+            ):
+                raise ConflictAPIException({
+                    'detail': (
+                        'Product prices or order total changed before order placement. '
+                        'Please review the updated prices and confirm before continuing.'
+                    ),
+                    'code': 'price_changed',
+                    'price_changes': price_changes,
+                    'expected_total': (
+                        str(expected_total_decimal)
+                        if expected_total_decimal is not None
+                        else None
+                    ),
+                    'current_subtotal': str(subtotal),
+                    'current_delivery_charge': (
+                        str(delivery_charge.quantize(Decimal('0.01')))
+                        if delivery_charge is not None
+                        else None
+                    ),
+                    'delivery_zone_name': delivery_zone_name,
+                    'current_total': str(total),
+                })
 
             payment_method = validated_data['payment_method']
             if payment_method == Order.PaymentMethod.RAZORPAY:
@@ -617,14 +866,16 @@ class OrderCreateSerializer(serializers.Serializer):
                 delivery_instructions=validated_data['delivery_instructions'],
                 subtotal=subtotal,
                 delivery_charge=delivery_charge,
+                delivery_zone_name=delivery_zone_name,
+                delivery_zone_snapshot=delivery_zone_snapshot,
                 total=total,
                 order_status=Order.OrderStatus.PENDING,
                 payment_status=Order.PaymentStatus.PENDING,
                 payment_method=payment_method,
                 payment_expires_at=payment_expires_at,
+                idempotency_key=idempotency_key,
+                idempotency_request_hash=request_hash,
             )
-            if authenticated_customer is None:
-                order._generated_guest_access_token = order.set_guest_access_token()
             order.save()
 
             for order_item in order_items_to_create:
@@ -666,4 +917,5 @@ class OrderCreateSerializer(serializers.Serializer):
                     event='order_placed',
                 )
 
+        self.context['idempotent_replay'] = False
         return order

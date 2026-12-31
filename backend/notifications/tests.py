@@ -1,11 +1,13 @@
 import hashlib
 import hmac
 import json
+from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.test import override_settings
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 from catalogue.models import Category, Product, ProductVariant
@@ -203,6 +205,8 @@ class CustomerNotificationTests(APITestCase):
                 'customer_name': 'Amina Khan',
                 'customer_mobile': '9876543210',
                 'fulfilment_method': 'store_pickup',
+                'pickup_date': (timezone.localdate() + timedelta(days=1)).isoformat(),
+                'pickup_time': '14:00',
                 'payment_method': 'razorpay',
                 'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
             },
@@ -580,7 +584,12 @@ class BrevoProviderAndOutboxTests(APITestCase):
             # Post-delivered hard_bounce never downgrades DELIVERED state
             self.client.post(
                 webhook_url,
-                {'event': 'hard_bounce', 'message-id': '<msg-brevo-201@smtp.brevo>', 'ts_event': 1798690099},
+                {
+                    'event': 'hard_bounce',
+                    'message-id': '<msg-brevo-201@smtp.brevo>',
+                    'email': 'tariq@gmail.com',
+                    'ts_event': 1798690099,
+                },
                 format='json',
                 HTTP_AUTHORIZATION='Bearer webhook-bearer-secret-456',
             )
@@ -602,6 +611,7 @@ class BrevoProviderAndOutboxTests(APITestCase):
                 {
                     'event': 'hard_bounce',
                     'message-id': '<msg-brevo-bounce1@smtp.brevo>',
+                    'email': 'bounce1@gmail.com',
                     'reason': 'Mailbox does not exist',
                     'ts_event': 1798690123,
                 },
@@ -782,3 +792,103 @@ class BrevoProviderAndOutboxTests(APITestCase):
         unknown_e.refresh_from_db()
         self.assertEqual(failed_e.status, EmailOutbox.Status.ACCEPTED_BY_PROVIDER)
         self.assertEqual(unknown_e.status, EmailOutbox.Status.UNKNOWN)
+
+    def test_brevo_webhook_rejects_outbox_match_on_recipient_or_provider_mismatch(self):
+        from django.urls import reverse
+        from rest_framework import status
+        from .models import EmailOutbox, EmailWebhookEvent
+
+        webhook_url = reverse('brevo-webhook')
+
+        brevo_row = self._create_outbox(key_suffix='wh-rec1', recipient='real@gmail.com')
+        brevo_row.status = EmailOutbox.Status.ACCEPTED_BY_PROVIDER
+        brevo_row.provider_name = 'brevo'
+        brevo_row.provider_message_id = '<msg-brevo-rec1@smtp.brevo>'
+        brevo_row.save(update_fields=['status', 'provider_name', 'provider_message_id'])
+
+        apps_row = self._create_outbox(key_suffix='wh-apps1', recipient='apps@gmail.com')
+        apps_row.status = EmailOutbox.Status.ACCEPTED_BY_PROVIDER
+        apps_row.provider_name = 'apps_script'
+        apps_row.provider_message_id = '<msg-apps-1@script.google>'
+        apps_row.save(update_fields=['status', 'provider_name', 'provider_message_id'])
+
+        with override_settings(BREVO_WEBHOOK_TOKEN='webhook-bearer-secret-456'):
+            mismatch_res = self.client.post(
+                webhook_url,
+                [
+                    {
+                        'event': 'hard_bounce',
+                        'message-id': '<msg-brevo-rec1@smtp.brevo>',
+                        'email': 'spoofed@evil.example',
+                        'reason': 'Mismatch',
+                        'ts_event': 1798690201,
+                    },
+                    {
+                        'event': 'hard_bounce',
+                        'message-id': '<msg-brevo-rec1@smtp.brevo>',
+                        'ts_event': 1798690202,
+                    },
+                    {
+                        'event': 'delivered',
+                        'message-id': '<msg-apps-1@script.google>',
+                        'email': 'apps@gmail.com',
+                        'ts_event': 1798690203,
+                    },
+                ],
+                format='json',
+                HTTP_AUTHORIZATION='Bearer webhook-bearer-secret-456',
+            )
+
+        self.assertEqual(mismatch_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(mismatch_res.data['processed'], 0)
+        self.assertEqual(mismatch_res.data['unmatched'], 3)
+
+        brevo_row.refresh_from_db()
+        apps_row.refresh_from_db()
+        self.assertEqual(brevo_row.status, EmailOutbox.Status.ACCEPTED_BY_PROVIDER)
+        self.assertEqual(apps_row.status, EmailOutbox.Status.ACCEPTED_BY_PROVIDER)
+        self.assertEqual(EmailWebhookEvent.objects.filter(outbox_entry=brevo_row).count(), 0)
+        self.assertEqual(EmailWebhookEvent.objects.filter(outbox_entry=apps_row).count(), 0)
+
+    def test_stale_sending_lock_respects_configured_timeout_bounds(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from .models import EmailOutbox
+        from .outbox import retry_eligible_email_outbox_entries
+
+        entry = self._create_outbox(key_suffix='timeout-lock', recipient='slowlock@gmail.com')
+        entry.status = EmailOutbox.Status.SENDING
+        entry.attempt_count = 1
+        entry.last_attempt_at = timezone.now() - timedelta(minutes=6)
+        entry.save(update_fields=['status', 'attempt_count', 'last_attempt_at'])
+
+        sent_to = []
+
+        class _OkResp:
+            status = 201
+            def read(self):
+                return b'{"messageId":"<timeout-lock-recovered@brevo>"}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def spy_urlopen(req_obj, timeout=10):
+            sent_to.append(json.loads(req_obj.data.decode('utf-8'))['to'][0]['email'])
+            return _OkResp()
+
+        # When configured provider timeout is 400s (+60s floor = 460s), a 6-minute lock is NOT stale yet.
+        with override_settings(BREVO_API_TIMEOUT_SECONDS=400):
+            with patch('notifications.email_providers.urllib.request.urlopen', side_effect=spy_urlopen):
+                counts_protected = retry_eligible_email_outbox_entries(limit=10)
+        self.assertEqual(counts_protected['checked'], 0)
+        self.assertEqual(sent_to, [])
+
+        # Once past timeout + 60s, the stale SENDING lock is safely reclaimed.
+        entry.last_attempt_at = timezone.now() - timedelta(seconds=500)
+        entry.save(update_fields=['last_attempt_at'])
+        with override_settings(BREVO_API_TIMEOUT_SECONDS=400):
+            with patch('notifications.email_providers.urllib.request.urlopen', side_effect=spy_urlopen):
+                counts_reclaimed = retry_eligible_email_outbox_entries(limit=10)
+        self.assertEqual(counts_reclaimed['accepted'], 1)
+        self.assertEqual(sent_to, ['slowlock@gmail.com'])

@@ -14,6 +14,7 @@ from orders.serializers import OrderSerializer
 from .gateway import (
     PaymentConfigurationError,
     PaymentGatewayError,
+    PaymentGatewayTimeoutError,
     SignatureVerificationError,
     is_razorpay_configured,
 )
@@ -99,6 +100,15 @@ class PaymentCreateAPIView(APIView):
                 {'detail': exc.message, 'code': exc.code},
                 status=exc.status_code,
             )
+        except PaymentGatewayTimeoutError as exc:
+            return Response(
+                {
+                    'detail': str(exc),
+                    'code': 'gateway_timeout',
+                    'outcome_unknown': True,
+                },
+                status=status.HTTP_504_GATEWAY_TIMEOUT,
+            )
         except PaymentGatewayError as exc:
             return Response(
                 {'detail': str(exc)},
@@ -180,6 +190,16 @@ class PaymentVerifyAPIView(APIView):
             return Response(
                 {'detail': exc.message, 'code': exc.code, 'verified': False},
                 status=exc.status_code,
+            )
+        except PaymentGatewayTimeoutError as exc:
+            return Response(
+                {
+                    'detail': str(exc),
+                    'code': 'gateway_timeout',
+                    'outcome_unknown': True,
+                    'verified': False,
+                },
+                status=status.HTTP_504_GATEWAY_TIMEOUT,
             )
         except PaymentGatewayError as exc:
             return Response(

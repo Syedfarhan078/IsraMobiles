@@ -16,7 +16,7 @@ from django.test import RequestFactory, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APITestCase, APITransactionTestCase
 from catalogue.models import Brand, Category, Product, ProductVariant
 from customers.email_otp import InMemoryEmailOTPProvider
 from customers.models import Customer
@@ -120,11 +120,51 @@ class RazorpayPaymentTests(APITestCase):
         self.webhook_url = reverse('payment-webhook-razorpay')
 
     def _create_online_order(self, *, authenticated_customer=None, quantity=1):
-        if authenticated_customer is not None:
-            self.client.force_authenticate(user=authenticated_customer.user)
-        else:
-            self.client.force_authenticate(user=None)
+        if authenticated_customer is None:
+            from inventory.services import reserve_stock_for_order
+            from orders.models import OrderItem, OrderStatusHistory
+            from orders.serializers import OrderSerializer
 
+            subtotal = (self.variant.price * quantity).quantize(Decimal('0.01'))
+            order = Order(
+                customer=None,
+                customer_name='Historical Guest',
+                customer_mobile='9876543210',
+                customer_email='amina@example.com',
+                fulfilment_method=Order.FulfilmentMethod.STORE_PICKUP,
+                payment_method=Order.PaymentMethod.RAZORPAY,
+                subtotal=subtotal,
+                delivery_charge=Decimal('0.00'),
+                total=subtotal,
+                payment_expires_at=timezone.now() + timedelta(minutes=30),
+            )
+            raw_token = order.set_guest_access_token()
+            order._generated_guest_access_token = raw_token
+            order.save()
+            OrderItem.objects.create(
+                order=order,
+                product=self.product,
+                variant=self.variant,
+                product_name=self.product.name,
+                product_slug=self.product.slug,
+                variant_sku=self.variant.sku,
+                variant_attributes=dict(self.variant.attributes or {}),
+                unit_price=self.variant.price,
+                quantity=quantity,
+                line_subtotal=subtotal,
+            )
+            reserve_stock_for_order(order, {self.variant.id: quantity})
+            OrderStatusHistory.objects.create(
+                order=order,
+                previous_status='',
+                new_status=Order.OrderStatus.PENDING,
+                changed_by=None,
+                note='Historical guest order fixture.',
+                is_customer_visible=True,
+            )
+            return OrderSerializer(order, context={'include_guest_token': True}).data
+
+        self.client.force_authenticate(user=authenticated_customer.user)
         res = self.client.post(
             self.order_create_url,
             {
@@ -132,6 +172,8 @@ class RazorpayPaymentTests(APITestCase):
                 'customer_mobile': '9876543210',
                 'customer_email': 'amina@example.com',
                 'fulfilment_method': 'store_pickup',
+                'pickup_date': (timezone.localdate() + timedelta(days=1)).isoformat(),
+                'pickup_time': '14:00',
                 'payment_method': 'razorpay',
                 'items': [
                     {
@@ -154,17 +196,21 @@ class RazorpayPaymentTests(APITestCase):
             self.assertFalse(cfg.data['online_payment_enabled'])
 
             # Cannot create online order while gateway disabled
+            self.client.force_authenticate(user=self.customer_a.user)
             res = self.client.post(
                 self.order_create_url,
                 {
                     'customer_name': 'Amina Khan',
                     'customer_mobile': '9876543210',
                     'fulfilment_method': 'store_pickup',
+                    'pickup_date': (timezone.localdate() + timedelta(days=1)).isoformat(),
+                    'pickup_time': '14:00',
                     'payment_method': 'razorpay',
                     'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
                 },
                 format='json',
             )
+            self.client.force_authenticate(user=None)
             self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
             self.assertIn('payment_method', res.data)
             self.assertEqual(Order.objects.count(), 0)
@@ -867,6 +913,15 @@ class ManualUPIQRPaymentTests(APITestCase):
             password='unused_test_password_123',
         )
         self.non_staff_user = self.customer_a.user
+        from orders.models import DeliveryZone, ServiceablePinCode
+
+        upi_zone = DeliveryZone.objects.create(
+            name='UPI Pune Test Zone',
+            slug='upi-pune-zone',
+            delivery_charge=Decimal('0.00'),
+            is_active=True,
+        )
+        ServiceablePinCode.objects.create(pin_code='411001', zone=upi_zone, is_active=True)
 
         self.order_create_url = reverse('order-create')
         self.submit_utr_url = reverse('payment-upi-qr-submit-utr')
@@ -887,10 +942,57 @@ class ManualUPIQRPaymentTests(APITestCase):
         )
 
     def _create_upi_order(self, *, authenticated_customer=None, quantity=1, total_override=None):
-        if authenticated_customer is not None:
-            self.client.force_authenticate(user=authenticated_customer.user)
-        else:
-            self.client.force_authenticate(user=None)
+        if authenticated_customer is None:
+            from inventory.services import reserve_stock_for_order
+            from orders.models import OrderItem, OrderStatusHistory
+            from orders.serializers import OrderSerializer
+
+            subtotal = (self.variant.price * quantity).quantize(Decimal('0.01'))
+            order = Order(
+                customer=None,
+                customer_name='Historical Guest',
+                customer_mobile='9876543210',
+                customer_email='amina@gmail.com',
+                fulfilment_method=Order.FulfilmentMethod.HOME_DELIVERY,
+                payment_method=Order.PaymentMethod.UPI_QR,
+                building_details='Flat 12',
+                street_locality='Station Road',
+                area='Camp',
+                city='Pune',
+                state='Maharashtra',
+                pin_code='411001',
+                subtotal=subtotal,
+                delivery_charge=None,
+                total=subtotal,
+                payment_expires_at=timezone.now() + timedelta(minutes=60),
+            )
+            raw_token = order.set_guest_access_token()
+            order._generated_guest_access_token = raw_token
+            order.save()
+            OrderItem.objects.create(
+                order=order,
+                product=self.product,
+                variant=self.variant,
+                product_name=self.product.name,
+                product_slug=self.product.slug,
+                variant_sku=self.variant.sku,
+                variant_attributes=dict(self.variant.attributes or {}),
+                unit_price=self.variant.price,
+                quantity=quantity,
+                line_subtotal=subtotal,
+            )
+            reserve_stock_for_order(order, {self.variant.id: quantity})
+            OrderStatusHistory.objects.create(
+                order=order,
+                previous_status='',
+                new_status=Order.OrderStatus.PENDING,
+                changed_by=None,
+                note='Historical guest order fixture.',
+                is_customer_visible=True,
+            )
+            return OrderSerializer(order, context={'include_guest_token': True}).data
+
+        self.client.force_authenticate(user=authenticated_customer.user)
 
         payload = {
             'customer_name': 'Amina Khan',
@@ -926,17 +1028,21 @@ class ManualUPIQRPaymentTests(APITestCase):
         self.assertFalse(cfg_before.data['upi_qr_enabled'])
         self.assertEqual(cfg_before.data['upi_qr_image_url'], '')
 
+        self.client.force_authenticate(user=self.customer_a.user)
         blocked = self.client.post(
             self.order_create_url,
             {
-                'customer_name': 'Guest Buyer',
+                'customer_name': 'Auth Buyer',
                 'customer_mobile': '9876543210',
                 'fulfilment_method': 'store_pickup',
+                'pickup_date': (timezone.localdate() + timedelta(days=1)).isoformat(),
+                'pickup_time': '14:00',
                 'payment_method': 'upi_qr',
                 'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
             },
             format='json',
         )
+        self.client.force_authenticate(user=None)
         self.assertEqual(blocked.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn('payment_method', blocked.data)
         self.assertEqual(Order.objects.count(), 0)
@@ -1344,6 +1450,8 @@ class ManualUPIQRPaymentTests(APITestCase):
                 'customer_name': 'Oversell Attempt',
                 'customer_mobile': '9876543210',
                 'fulfilment_method': 'store_pickup',
+                'pickup_date': (timezone.localdate() + timedelta(days=1)).isoformat(),
+                'pickup_time': '14:00',
                 'payment_method': 'upi_qr',
                 'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 3}],
             },
@@ -1555,15 +1663,29 @@ class ManualUPIQRPaymentTests(APITestCase):
         self.assertEqual(self.inventory.reserved_stock, 0)
         self.assertEqual(self.inventory.on_hand_stock, 4)
 
-        # Admin resolves late recovery with mandatory audit note without modifying inventory
+        # Admin cannot resolve as refunded without structured refund evidence
         upi_admin = ManualUPIPaymentAdmin(ManualUPIPayment, AdminSite())
         rf = RequestFactory()
         req = rf.post('/admin/payments/manualupipayment/')
         req.user = self.admin_user
+        missing_ev_form = ManualUPIPaymentAdminForm(
+            data={
+                'verification_decision': 'resolve_recovery_refunded',
+                'reconciliation_note': 'Refunded without structured evidence check.',
+            },
+            instance=late_sub,
+        )
+        self.assertFalse(missing_ev_form.is_valid())
+
+        # Admin resolves late recovery with structured refund evidence without modifying inventory
+        confirmed_ts = timezone.now() - timedelta(minutes=1)
         form = ManualUPIPaymentAdminForm(
             data={
                 'verification_decision': 'resolve_recovery_refunded',
-                'reconciliation_note': 'Refunded Rs 39,998.00 via PhonePe Business TXN R999111.',
+                'reconciliation_note': 'Refunded Rs 39,998.00 via PhonePe Business TXN.',
+                'refund_reference_input': 'REFUNDR999111',
+                'refund_amount_input': '39998.00',
+                'refund_confirmed_at_input': confirmed_ts.strftime('%Y-%m-%d %H:%M:%S'),
             },
             instance=late_sub,
         )
@@ -1574,6 +1696,9 @@ class ManualUPIQRPaymentTests(APITestCase):
         late_sub.refresh_from_db()
         self.inventory.refresh_from_db()
         self.assertEqual(late_sub.status, ManualUPIPayment.Status.RECOVERY_RESOLVED)
+        self.assertEqual(late_sub.refund_reference, 'REFUNDR999111')
+        self.assertEqual(late_sub.refund_amount, Decimal('39998.00'))
+        self.assertIsNotNone(late_sub.refund_confirmed_at)
         self.assertEqual(self.inventory.on_hand_stock, 4)
         self.assertEqual(self.inventory.reserved_stock, 0)
         self.assertEqual(
@@ -1587,6 +1712,9 @@ class ManualUPIQRPaymentTests(APITestCase):
                 admin_user=self.non_staff_user,
                 resolution='refunded',
                 review_note='Unauthorized check',
+                refund_reference='UNAUTHREF123',
+                refund_amount=Decimal('19999.00'),
+                refund_confirmed_at=confirmed_ts,
             )
 
 
@@ -1610,6 +1738,17 @@ class PaymentOutboxLifecycleEmailTests(APITestCase):
         Inventory.objects.create(variant=self.variant, on_hand_stock=5, reserved_stock=0)
         from django.contrib.auth import get_user_model
         self.admin_user = get_user_model().objects.create_superuser('paymailadmin', 'payadmin@isra.test', 'AdminPass123!')
+        self.customer, _ = Customer.get_or_create_for_email('sana@gmail.com')
+        self.client.force_authenticate(user=self.customer.user)
+        from orders.models import DeliveryZone, ServiceablePinCode
+
+        email_zone = DeliveryZone.objects.create(
+            name='Bengaluru Central Zone',
+            slug='paymail-blr-zone',
+            delivery_charge=Decimal('0.00'),
+            is_active=True,
+        )
+        ServiceablePinCode.objects.create(pin_code='560025', zone=email_zone, is_active=True)
         MerchantUPIQRConfig.objects.create(
             merchant_name='ISRA MOBILES',
             upi_id='isramobiles@okicici',
@@ -1650,7 +1789,6 @@ class PaymentOutboxLifecycleEmailTests(APITestCase):
                     'order_number': order_res.data['order_number'],
                     'utr_number': '510099998888',
                 },
-                HTTP_X_ORDER_ACCESS_TOKEN=order_res.data['guest_access_token'],
                 format='json',
             )
             self.assertEqual(utr_res.status_code, status.HTTP_201_CREATED)
@@ -1719,3 +1857,914 @@ class PaymentOutboxLifecycleEmailTests(APITestCase):
                 status=EmailOutbox.Status.ACCEPTED_BY_PROVIDER,
             ).exists()
         )
+
+
+@override_settings(**TEST_RAZORPAY_SETTINGS, EMAIL_DELIVERY_BACKEND='in_memory', SHOP_OWNER_EMAIL='owner@isramobiles.test')
+class Phase4GatewayReliabilityTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        InMemoryEmailOTPProvider.outbox.clear()
+        self.category = Category.objects.create(name='Smartphones', slug='p4-phones')
+        self.brand = Brand.objects.create(name='Samsung', slug='p4-samsung')
+        self.product = Product.objects.create(
+            name='Galaxy Z Fold 6',
+            slug='p4-fold-6',
+            category=self.category,
+            brand=self.brand,
+            is_active=True,
+        )
+        self.variant = ProductVariant.objects.create(
+            product=self.product,
+            sku='P4-ZF6-256',
+            attributes={'storage': '256GB'},
+            price=Decimal('120000.00'),
+            is_active=True,
+        )
+        self.inventory = Inventory.objects.create(
+            variant=self.variant,
+            on_hand_stock=5,
+            reserved_stock=0,
+            low_stock_threshold=1,
+            is_configured=True,
+        )
+        self.customer, _ = Customer.get_or_create_for_email('phase4buyer@gmail.com')
+        self.admin_user = get_user_model().objects.create_superuser(
+            username='p4_admin',
+            email='p4admin@isramobiles.test',
+            password='AdminPass4Test!',
+        )
+        self.order_create_url = reverse('order-create')
+        self.payment_create_url = reverse('payment-create')
+        self.payment_verify_url = reverse('payment-verify')
+        self.payment_failure_url = reverse('payment-failure')
+        self.webhook_url = reverse('payment-webhook-razorpay')
+
+    def tearDown(self):
+        cache.clear()
+
+    def _create_online_order(self):
+        self.client.force_authenticate(user=self.customer.user)
+        tomorrow = (timezone.localdate() + timedelta(days=1)).isoformat()
+        res = self.client.post(
+            self.order_create_url,
+            {
+                'customer_name': 'Phase Four Buyer',
+                'customer_mobile': '9876543210',
+                'customer_email': 'phase4buyer@gmail.com',
+                'fulfilment_method': 'store_pickup',
+                'payment_method': 'razorpay',
+                'pickup_date': tomorrow,
+                'pickup_time': '15:00',
+                'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
+            },
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+        return Order.objects.get(order_number=res.data['order_number'])
+
+    def _checkout_sig(self, gw_order_id, gw_payment_id):
+        msg = f'{gw_order_id}|{gw_payment_id}'.encode('utf-8')
+        return hmac.new(
+            TEST_RAZORPAY_SETTINGS['RAZORPAY_KEY_SECRET'].encode('utf-8'),
+            msg,
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _webhook_sig(self, raw_body):
+        return hmac.new(
+            TEST_RAZORPAY_SETTINGS['RAZORPAY_WEBHOOK_SECRET'].encode('utf-8'),
+            raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+
+    def test_create_timeout_marks_unknown_blocks_duplicate_and_cancel_and_http_error_cleans_up(self):
+        from io import StringIO
+        from payments.gateway import PaymentGatewayTimeoutError
+        from payments.models import PaymentAttemptAuditLog
+
+        order = self._create_online_order()
+
+        # 1. Explicit gateway HTTP rejection (non-timeout) cleans up unfilled CREATED reservation so customer can retry
+        with patch.object(
+            RazorpayGateway,
+            'create_gateway_order',
+            side_effect=PaymentGatewayError('Razorpay API rejected currency test.'),
+        ):
+            fail_init = self.client.post(
+                self.payment_create_url,
+                {'order_number': order.order_number},
+                format='json',
+            )
+        self.assertEqual(fail_init.status_code, status.HTTP_502_BAD_GATEWAY)
+        self.assertEqual(PaymentAttempt.objects.filter(order=order).count(), 1)
+        self.assertEqual(
+            PaymentAttempt.objects.get(order=order).status,
+            PaymentAttempt.Status.FAILED,
+        )
+
+        # 2. Timeout during gateway order creation leaves attempt UNKNOWN + blocks duplicate create, cancel, & expiry
+        with patch.object(
+            RazorpayGateway,
+            'create_gateway_order',
+            side_effect=PaymentGatewayTimeoutError('Gateway socket read timed out.'),
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                timeout_res = self.client.post(
+                    self.payment_create_url,
+                    {'order_number': order.order_number},
+                    format='json',
+                )
+        self.assertEqual(timeout_res.status_code, status.HTTP_504_GATEWAY_TIMEOUT)
+        self.assertEqual(timeout_res.data['code'], 'gateway_timeout')
+        self.assertTrue(timeout_res.data['outcome_unknown'])
+
+        unknown_attempt = PaymentAttempt.objects.get(
+            order=order,
+            status=PaymentAttempt.Status.UNKNOWN,
+        )
+        self.assertIn('timed out', unknown_attempt.unknown_reason.lower())
+        self.assertIsNotNone(unknown_attempt.unknown_since)
+        self.assertTrue(
+            PaymentAttemptAuditLog.objects.filter(
+                payment_attempt=unknown_attempt,
+                action=PaymentAttemptAuditLog.Action.OUTCOME_UNKNOWN,
+            ).exists()
+        )
+        self.assertTrue(
+            Notification.objects.filter(
+                customer=self.customer,
+                order=order,
+                notification_type=Notification.NotificationType.PAYMENT_OUTCOME_UNKNOWN,
+            ).exists()
+        )
+
+        # Blind duplicate create is blocked cleanly
+        dup_res = self.client.post(
+            self.payment_create_url,
+            {'order_number': order.order_number},
+            format='json',
+        )
+        self.assertEqual(dup_res.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(dup_res.data['code'], 'payment_outcome_unknown')
+
+        # Customer cancellation blocked while gateway outcome is UNKNOWN
+        cancel_res = self.client.post(
+            reverse('my-orders-cancel', kwargs={'order_number': order.order_number}),
+            {},
+            format='json',
+        )
+        self.assertEqual(cancel_res.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(cancel_res.data['code'], 'payment_outcome_unknown')
+
+        # Expiry cron skips orders with active UNKNOWN attempt even past deadline
+        Order.objects.filter(pk=order.pk).update(
+            payment_expires_at=timezone.now() - timedelta(minutes=20)
+        )
+        out = StringIO()
+        call_command('expire_unpaid_orders', limit=50, stdout=out)
+        self.assertIn('Expired and released stock for 0', out.getvalue())
+        order.refresh_from_db()
+        self.assertEqual(order.order_status, Order.OrderStatus.PENDING)
+        self.assertEqual(order.stock_state, Order.StockState.RESERVED)
+
+    def test_verify_timeout_unknown_and_admin_reconciliation_transitions_and_monotonic_capture(self):
+        from payments.admin import reconcile_selected_unknown_attempts
+        from payments.gateway import PaymentGatewayTimeoutError
+        from payments.services import (
+            reconcile_unknown_payment_attempt,
+            validate_payment_attempt_transition,
+        )
+
+        # Case 1: Timeout during verification -> UNKNOWN -> Admin action recovers captured payment -> PAID
+        order1 = self._create_online_order()
+        with patch.object(
+            RazorpayGateway,
+            'create_gateway_order',
+            return_value={'id': 'order_VerTimeout1', 'amount': int(order1.total * 100), 'currency': 'INR'},
+        ):
+            self.assertEqual(
+                self.client.post(self.payment_create_url, {'order_number': order1.order_number}, format='json').status_code,
+                status.HTTP_201_CREATED,
+            )
+
+        with patch.object(
+            RazorpayGateway,
+            'fetch_payment',
+            side_effect=PaymentGatewayTimeoutError('Verification socket timed out.'),
+        ):
+            v_timeout = self.client.post(
+                self.payment_verify_url,
+                {
+                    'order_number': order1.order_number,
+                    'razorpay_order_id': 'order_VerTimeout1',
+                    'razorpay_payment_id': 'pay_VerTimeout1',
+                    'razorpay_signature': self._checkout_sig('order_VerTimeout1', 'pay_VerTimeout1'),
+                },
+                format='json',
+            )
+        self.assertEqual(v_timeout.status_code, status.HTTP_504_GATEWAY_TIMEOUT)
+        self.assertEqual(v_timeout.data['code'], 'gateway_timeout')
+        attempt1 = PaymentAttempt.objects.get(order=order1)
+        self.assertEqual(attempt1.status, PaymentAttempt.Status.UNKNOWN)
+
+        # Reconcile via admin action with fetch_payment returning captured payment
+        from django.contrib.messages.storage.fallback import FallbackStorage
+
+        attempt_admin = PaymentAttemptAdmin(PaymentAttempt, AdminSite())
+        rf = RequestFactory()
+        req = rf.post('/admin/payments/paymentattempt/')
+        req.user = self.admin_user
+        setattr(req, 'session', 'session')
+        req._messages = FallbackStorage(req)
+        with patch.object(
+            RazorpayGateway,
+            'fetch_payment',
+            return_value={
+                'id': 'pay_VerTimeout1',
+                'order_id': 'order_VerTimeout1',
+                'amount': int(order1.total * 100),
+                'currency': 'INR',
+                'status': 'captured',
+            },
+        ):
+            reconcile_selected_unknown_attempts(
+                attempt_admin,
+                req,
+                PaymentAttempt.objects.filter(pk=attempt1.pk),
+            )
+
+        order1.refresh_from_db()
+        attempt1.refresh_from_db()
+        self.assertEqual(attempt1.status, PaymentAttempt.Status.CAPTURED)
+        self.assertEqual(order1.payment_status, Order.PaymentStatus.PAID)
+        self.assertEqual(order1.order_status, Order.OrderStatus.PENDING)
+
+        # Monotonic guard: CAPTURED cannot be downgraded to FAILED, AUTHORIZED, or UNKNOWN via failure callback, webhook, or validator
+        with self.assertRaises(PaymentStateError):
+            validate_payment_attempt_transition(
+                PaymentAttempt.Status.CAPTURED,
+                PaymentAttempt.Status.FAILED,
+            )
+
+        with patch.object(
+            RazorpayGateway,
+            'fetch_payment',
+            return_value={
+                'id': 'pay_VerTimeout1',
+                'order_id': 'order_VerTimeout1',
+                'amount': int(order1.total * 100),
+                'currency': 'INR',
+                'status': 'failed',
+            },
+        ):
+            fail_cb = self.client.post(
+                self.payment_failure_url,
+                {
+                    'order_number': order1.order_number,
+                    'razorpay_order_id': 'order_VerTimeout1',
+                    'razorpay_payment_id': 'pay_VerTimeout1',
+                    'error_code': 'GATEWAY_ERROR',
+                },
+                format='json',
+            )
+            self.assertEqual(fail_cb.status_code, status.HTTP_200_OK)
+
+        fail_wh_body = json.dumps({
+            'event': 'payment.failed',
+            'payload': {
+                'payment': {
+                    'entity': {
+                        'id': 'pay_VerTimeout1',
+                        'order_id': 'order_VerTimeout1',
+                        'amount': int(order1.total * 100),
+                        'currency': 'INR',
+                        'status': 'failed',
+                        'error_code': 'BAD_REQUEST',
+                    }
+                }
+            },
+        }).encode('utf-8')
+        self.client.force_authenticate(user=None)
+        wh_down = self.client.post(
+            self.webhook_url,
+            data=fail_wh_body,
+            content_type='application/json',
+            HTTP_X_RAZORPAY_SIGNATURE=self._webhook_sig(fail_wh_body),
+            HTTP_X_RAZORPAY_EVENT_ID='evt_no_downgrade_1',
+        )
+        self.assertEqual(wh_down.status_code, status.HTTP_200_OK)
+        attempt1.refresh_from_db()
+        order1.refresh_from_db()
+        self.assertEqual(attempt1.status, PaymentAttempt.Status.CAPTURED)
+        self.assertEqual(order1.payment_status, Order.PaymentStatus.PAID)
+
+        # Case 2a: Reconcile UNKNOWN when create timed out before gateway_order_id was captured -> no_gateway_identifiers (remains UNKNOWN safely)
+        order2 = self._create_online_order()
+        attempt2 = PaymentAttempt.objects.create(
+            order=order2,
+            gateway=PaymentAttempt.Gateway.RAZORPAY,
+            amount=order2.total,
+            amount_paise=int(order2.total * 100),
+            currency='INR',
+            status=PaymentAttempt.Status.UNKNOWN,
+            unknown_reason='create timeout',
+            unknown_since=timezone.now(),
+        )
+        reconciled_att, _, outcome = reconcile_unknown_payment_attempt(attempt2, admin_user=self.admin_user)
+        self.assertEqual(outcome, 'no_gateway_identifiers')
+        self.assertEqual(reconciled_att.status, PaymentAttempt.Status.UNKNOWN)
+
+        # Case 2b: Reconcile UNKNOWN with gateway_order_id via fetch_order_payments -> FAILED cleanly
+        order2b = self._create_online_order()
+        attempt2b = PaymentAttempt.objects.create(
+            order=order2b,
+            gateway=PaymentAttempt.Gateway.RAZORPAY,
+            gateway_order_id='order_CreateTimedOutWithId2',
+            amount=order2b.total,
+            amount_paise=int(order2b.total * 100),
+            currency='INR',
+            status=PaymentAttempt.Status.UNKNOWN,
+            unknown_reason='verify timeout before payment id stored',
+            unknown_since=timezone.now(),
+        )
+        with patch.object(
+            RazorpayGateway,
+            'fetch_order_payments',
+            return_value={
+                'items': [
+                    {
+                        'id': 'pay_Fail2b',
+                        'order_id': 'order_CreateTimedOutWithId2',
+                        'amount': int(order2b.total * 100),
+                        'currency': 'INR',
+                        'status': 'failed',
+                        'error_description': 'Card declined by issuer',
+                    }
+                ]
+            },
+        ):
+            rec_att2b, _, outcome2b = reconcile_unknown_payment_attempt(attempt2b, admin_user=self.admin_user)
+        self.assertEqual(outcome2b, 'failed')
+        self.assertEqual(rec_att2b.status, PaymentAttempt.Status.FAILED)
+
+        # Case 3: Reconcile UNKNOWN after order cancelled while gateway captured -> NEEDS_RECOVERY (never reactivates)
+        order3 = self._create_online_order()
+        attempt3 = PaymentAttempt.objects.create(
+            order=order3,
+            gateway=PaymentAttempt.Gateway.RAZORPAY,
+            gateway_order_id='order_UnkCancelled3',
+            gateway_payment_id='pay_UnkCancelled3',
+            amount=order3.total,
+            amount_paise=int(order3.total * 100),
+            currency='INR',
+            status=PaymentAttempt.Status.UNKNOWN,
+            unknown_reason='verify timeout',
+            unknown_since=timezone.now(),
+        )
+        Order.objects.filter(pk=order3.pk).update(
+            order_status=Order.OrderStatus.CANCELLED,
+            stock_state=Order.StockState.RELEASED,
+        )
+        with patch.object(
+            RazorpayGateway,
+            'fetch_payment',
+            return_value={
+                'id': 'pay_UnkCancelled3',
+                'order_id': 'order_UnkCancelled3',
+                'amount': int(order3.total * 100),
+                'currency': 'INR',
+                'status': 'captured',
+            },
+        ):
+            rec_att3, rec_ord3, outcome3 = reconcile_unknown_payment_attempt(attempt3, admin_user=self.admin_user)
+        self.assertEqual(outcome3, 'needs_recovery')
+        self.assertEqual(rec_att3.status, PaymentAttempt.Status.NEEDS_RECOVERY)
+        self.assertEqual(rec_ord3.order_status, Order.OrderStatus.CANCELLED)
+        self.assertEqual(rec_ord3.stock_state, Order.StockState.RELEASED)
+
+    def test_webhook_preserves_failed_events_and_handles_retry_and_authorized(self):
+        order = self._create_online_order()
+        attempt = PaymentAttempt.objects.create(
+            order=order,
+            gateway=PaymentAttempt.Gateway.RAZORPAY,
+            gateway_order_id='order_WhPreserve1',
+            amount=order.total,
+            amount_paise=int(order.total * 100),
+            currency='INR',
+            status=PaymentAttempt.Status.CREATED,
+        )
+
+        # 1. Transient unexpected DB error inside Tx 2 preserves WebhookEvent row with FAILED status & attempt_count
+        cap_body = json.dumps({
+            'event': 'payment.captured',
+            'payload': {
+                'payment': {
+                    'entity': {
+                        'id': 'pay_WhPreserve1',
+                        'order_id': 'order_WhPreserve1',
+                        'amount': int(order.total * 100),
+                        'currency': 'INR',
+                        'status': 'captured',
+                    }
+                }
+            },
+        }).encode('utf-8')
+        self.client.force_authenticate(user=None)
+        with patch('payments.services._mark_payment_captured', side_effect=RuntimeError('Simulated transient glitch')):
+            res_err = self.client.post(
+                self.webhook_url,
+                data=cap_body,
+                content_type='application/json',
+                HTTP_X_RAZORPAY_SIGNATURE=self._webhook_sig(cap_body),
+                HTTP_X_RAZORPAY_EVENT_ID='evt_fail_preserve_1',
+            )
+        self.assertEqual(res_err.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        ev = WebhookEvent.objects.get(event_id='evt_fail_preserve_1')
+        self.assertEqual(ev.processing_status, WebhookEvent.ProcessingStatus.FAILED)
+        self.assertEqual(ev.attempt_count, 1)
+        self.assertEqual(ev.gateway_payment_id, 'pay_WhPreserve1')
+        self.assertEqual(ev.payload_summary.get('id'), 'pay_WhPreserve1')
+
+        # Retry exact same webhook event succeeds and upgrades PROCESSED
+        res_retry = self.client.post(
+            self.webhook_url,
+            data=cap_body,
+            content_type='application/json',
+            HTTP_X_RAZORPAY_SIGNATURE=self._webhook_sig(cap_body),
+            HTTP_X_RAZORPAY_EVENT_ID='evt_fail_preserve_1',
+        )
+        self.assertEqual(res_retry.status_code, status.HTTP_200_OK)
+        ev.refresh_from_db()
+        attempt.refresh_from_db()
+        order.refresh_from_db()
+        self.assertEqual(ev.processing_status, WebhookEvent.ProcessingStatus.PROCESSED)
+        self.assertEqual(ev.attempt_count, 2)
+        self.assertEqual(attempt.status, PaymentAttempt.Status.CAPTURED)
+        self.assertEqual(order.payment_status, Order.PaymentStatus.PAID)
+
+    def test_strict_refund_evidence_validation_and_audit_preservation(self):
+        from django.forms.models import model_to_dict
+        from payments.models import PaymentAttemptAuditLog
+        from payments.services import resolve_order_reconciliation
+
+        order = self._create_online_order()
+        Order.objects.filter(pk=order.pk).update(
+            order_status=Order.OrderStatus.CANCELLED,
+            stock_state=Order.StockState.RELEASED,
+        )
+        order.refresh_from_db()
+        attempt = PaymentAttempt.objects.create(
+            order=order,
+            gateway=PaymentAttempt.Gateway.RAZORPAY,
+            gateway_order_id='order_RefundStrict1',
+            gateway_payment_id='pay_RefundStrict1',
+            amount=order.total,
+            amount_paise=int(order.total * 100),
+            currency='INR',
+            status=PaymentAttempt.Status.NEEDS_RECOVERY,
+            recovery_note='Captured after cancellation.',
+        )
+
+        # Reject missing / malformed Razorpay rfnd_ ID / reusing pay_ / excessive amount / future timestamp
+        valid_ts = timezone.now() - timedelta(minutes=2)
+        bad_cases = [
+            dict(refund_reference='', refund_amount=order.total, refund_confirmed_at=valid_ts),
+            dict(refund_reference='BADREFUND123', refund_amount=order.total, refund_confirmed_at=valid_ts),
+            dict(refund_reference='pay_RefundStrict1', refund_amount=order.total, refund_confirmed_at=valid_ts),
+            dict(refund_reference='rfnd_Ok12345', refund_amount=Decimal('0.00'), refund_confirmed_at=valid_ts),
+            dict(refund_reference='rfnd_Ok12345', refund_amount=order.total + Decimal('1.00'), refund_confirmed_at=valid_ts),
+            dict(refund_reference='rfnd_Ok12345', refund_amount=order.total, refund_confirmed_at=None),
+            dict(refund_reference='rfnd_Ok12345', refund_amount=order.total, refund_confirmed_at=timezone.now() + timedelta(hours=1)),
+        ]
+        for bad_kwargs in bad_cases:
+            with self.assertRaises(ValidationError, msg=f'Should reject {bad_kwargs}'):
+                resolve_order_reconciliation(
+                    order,
+                    admin_user=self.admin_user,
+                    resolution='refunded',
+                    review_note='Validating refund evidence.',
+                    **bad_kwargs,
+                )
+
+        # Valid Razorpay refund evidence resolves cleanly without touching CANCELLED order or RELEASED stock
+        base_form_data = {
+            k: ('' if v is None else v)
+            for k, v in model_to_dict(order, fields=OrderAdminForm.Meta.fields).items()
+        }
+        good_form = OrderAdminForm(
+            data={
+                **base_form_data,
+                'reconciliation_decision': 'refunded',
+                'reconciliation_note': 'Verified Razorpay full refund settlement.',
+                'refund_reference': 'rfnd_Phase4Valid99',
+                'refund_amount': str(order.total),
+                'refund_confirmed_at': valid_ts.strftime('%Y-%m-%d %H:%M:%S'),
+            },
+            instance=order,
+        )
+        self.assertTrue(good_form.is_valid(), good_form.errors)
+
+        count, updated_order = resolve_order_reconciliation(
+            order,
+            admin_user=self.admin_user,
+            resolution='refunded',
+            review_note='Verified Razorpay full refund settlement.',
+            refund_reference='rfnd_Phase4Valid99',
+            refund_amount=order.total,
+            refund_confirmed_at=valid_ts,
+        )
+        self.assertEqual(count, 1)
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.status, PaymentAttempt.Status.RECOVERY_RESOLVED)
+        self.assertEqual(attempt.refund_reference, 'rfnd_Phase4Valid99')
+        self.assertEqual(attempt.refund_amount, order.total)
+        self.assertEqual(updated_order.order_status, Order.OrderStatus.CANCELLED)
+        self.assertEqual(updated_order.payment_status, Order.PaymentStatus.REFUNDED)
+        self.assertEqual(updated_order.stock_state, Order.StockState.RELEASED)
+
+        audit = PaymentAttemptAuditLog.objects.get(
+            payment_attempt=attempt,
+            action=PaymentAttemptAuditLog.Action.RECOVERY_RESOLVED,
+        )
+        self.assertEqual(audit.refund_reference, 'rfnd_Phase4Valid99')
+        self.assertEqual(audit.refund_amount, order.total)
+
+
+@override_settings(**TEST_RAZORPAY_SETTINGS, EMAIL_DELIVERY_BACKEND='in_memory', SHOP_OWNER_EMAIL='owner@isramobiles.test')
+class Phase4ConcurrencyPostgreSQLTests(APITransactionTestCase):
+    def setUp(self):
+        cache.clear()
+        InMemoryEmailOTPProvider.outbox.clear()
+        self.category = Category.objects.create(name='Smartphones', slug='p4-conc-phones')
+        self.brand = Brand.objects.create(name='Apple', slug='p4-conc-apple')
+        self.product = Product.objects.create(
+            name='iPhone 16 Plus',
+            slug='p4-conc-iphone16plus',
+            category=self.category,
+            brand=self.brand,
+            is_active=True,
+        )
+        self.variant = ProductVariant.objects.create(
+            product=self.product,
+            sku='P4CONC-128',
+            attributes={'storage': '128GB'},
+            price=Decimal('89999.00'),
+            is_active=True,
+        )
+        Inventory.objects.create(variant=self.variant, on_hand_stock=6, reserved_stock=0, is_configured=True)
+        self.customer, _ = Customer.get_or_create_for_email('p4concbuyer@gmail.com')
+        self.order_create_url = reverse('order-create')
+        self.payment_create_url = reverse('payment-create')
+        self.payment_verify_url = reverse('payment-verify')
+        self.webhook_url = reverse('payment-webhook-razorpay')
+
+    def tearDown(self):
+        cache.clear()
+
+    def _make_order(self, idem):
+        from rest_framework.test import APIClient
+
+        c = APIClient()
+        c.force_authenticate(user=self.customer.user)
+        tomorrow = (timezone.localdate() + timedelta(days=1)).isoformat()
+        r = c.post(
+            self.order_create_url,
+            {
+                'customer_name': 'Conc Phase 4',
+                'customer_mobile': '9876543210',
+                'customer_email': 'p4concbuyer@gmail.com',
+                'fulfilment_method': 'store_pickup',
+                'payment_method': 'razorpay',
+                'pickup_date': tomorrow,
+                'pickup_time': '14:00',
+                'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
+            },
+            format='json',
+            HTTP_IDEMPOTENCY_KEY=idem,
+        )
+        self.assertEqual(r.status_code, status.HTTP_201_CREATED, r.data)
+        return Order.objects.get(order_number=r.data['order_number'])
+
+    def test_concurrent_payment_create_produces_one_gateway_order_and_one_attempt(self):
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from django.db import close_old_connections, connections
+        from rest_framework.test import APIClient
+
+        order = self._make_order('p4-conc-create-1')
+        gateway_calls = []
+        gateway_lock = threading.Lock()
+        barrier = threading.Barrier(2)
+
+        def _slow_gateway_create(*, amount_paise, currency, receipt, notes=None):
+            with gateway_lock:
+                gateway_calls.append(receipt)
+            time.sleep(0.15)
+            return {'id': 'order_ConcCreateSingle1', 'amount': amount_paise, 'currency': currency}
+
+        def _worker(_idx):
+            close_old_connections()
+            try:
+                c = APIClient()
+                c.force_authenticate(user=self.customer.user)
+                barrier.wait(timeout=5)
+                resp = c.post(
+                    self.payment_create_url,
+                    {'order_number': order.order_number},
+                    format='json',
+                )
+                return resp.status_code, resp.data
+            finally:
+                connections.close_all()
+
+        with patch.object(RazorpayGateway, 'create_gateway_order', side_effect=_slow_gateway_create):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(_worker, range(2)))
+
+        statuses = sorted(code for code, _ in results)
+        # Expect one 201 CREATED and the sibling hitting 409 lease-in-progress (or replaying 200 CREATED once completed)
+        self.assertIn(status.HTTP_201_CREATED, statuses)
+        self.assertTrue(
+            all(code in (status.HTTP_200_OK, status.HTTP_201_CREATED, status.HTTP_409_CONFLICT) for code in statuses),
+            results,
+        )
+        self.assertEqual(len(gateway_calls), 1)
+        self.assertEqual(PaymentAttempt.objects.filter(order=order, gateway_order_id='order_ConcCreateSingle1').count(), 1)
+
+    def test_concurrent_verify_and_webhook_capture_capture_strictly_once(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from django.db import close_old_connections, connections
+        from notifications.models import EmailOutbox
+        from rest_framework.test import APIClient
+
+        order = self._make_order('p4-conc-vw-1')
+        PaymentAttempt.objects.create(
+            order=order,
+            gateway=PaymentAttempt.Gateway.RAZORPAY,
+            gateway_order_id='order_ConcVW1',
+            amount=order.total,
+            amount_paise=int(order.total * 100),
+            currency='INR',
+            status=PaymentAttempt.Status.CREATED,
+        )
+        sig = hmac.new(
+            TEST_RAZORPAY_SETTINGS['RAZORPAY_KEY_SECRET'].encode('utf-8'),
+            b'order_ConcVW1|pay_ConcVW1',
+            hashlib.sha256,
+        ).hexdigest()
+        wh_body = json.dumps({
+            'event': 'payment.captured',
+            'payload': {
+                'payment': {
+                    'entity': {
+                        'id': 'pay_ConcVW1',
+                        'order_id': 'order_ConcVW1',
+                        'amount': int(order.total * 100),
+                        'currency': 'INR',
+                        'status': 'captured',
+                    }
+                }
+            },
+        }).encode('utf-8')
+        wh_sig = hmac.new(
+            TEST_RAZORPAY_SETTINGS['RAZORPAY_WEBHOOK_SECRET'].encode('utf-8'),
+            wh_body,
+            hashlib.sha256,
+        ).hexdigest()
+        barrier = threading.Barrier(2)
+
+        def _verify_worker():
+            close_old_connections()
+            try:
+                c = APIClient()
+                c.force_authenticate(user=self.customer.user)
+                barrier.wait(timeout=5)
+                return c.post(
+                    self.payment_verify_url,
+                    {
+                        'order_number': order.order_number,
+                        'razorpay_order_id': 'order_ConcVW1',
+                        'razorpay_payment_id': 'pay_ConcVW1',
+                        'razorpay_signature': sig,
+                    },
+                    format='json',
+                ).status_code
+            finally:
+                connections.close_all()
+
+        def _wh_worker():
+            close_old_connections()
+            try:
+                c = APIClient()
+                barrier.wait(timeout=5)
+                return c.post(
+                    self.webhook_url,
+                    data=wh_body,
+                    content_type='application/json',
+                    HTTP_X_RAZORPAY_SIGNATURE=wh_sig,
+                    HTTP_X_RAZORPAY_EVENT_ID='evt_conc_vw_1',
+                ).status_code
+            finally:
+                connections.close_all()
+
+        with patch.object(
+            RazorpayGateway,
+            'fetch_payment',
+            return_value={
+                'id': 'pay_ConcVW1',
+                'order_id': 'order_ConcVW1',
+                'amount': int(order.total * 100),
+                'currency': 'INR',
+                'status': 'captured',
+            },
+        ):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(_verify_worker)
+                f2 = pool.submit(_wh_worker)
+                s1 = f1.result(timeout=15)
+                s2 = f2.result(timeout=15)
+
+        self.assertEqual(s1, status.HTTP_200_OK)
+        self.assertEqual(s2, status.HTTP_200_OK)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, Order.PaymentStatus.PAID)
+        self.assertEqual(order.order_status, Order.OrderStatus.PENDING)
+        self.assertEqual(order.stock_state, Order.StockState.RESERVED)
+        self.assertEqual(EmailOutbox.objects.filter(order=order, event_type='payment_captured').count(), 2)  # customer + owner once
+
+    def test_two_phase_create_and_verify_execute_http_calls_strictly_outside_db_transactions(self):
+        from django.db import connection
+        from payments.models import PaymentAttemptAuditLog
+
+        order = self._make_order('p4-boundary-1')
+        self.client.force_authenticate(user=self.customer.user)
+        observed_create_tx = []
+        observed_verify_tx = []
+        observed_locks = []
+
+        def _fake_create_order(*, amount_paise, currency, receipt, notes=None):
+            observed_create_tx.append(connection.in_atomic_block)
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT count(*)
+                    FROM pg_locks l
+                    JOIN pg_class c ON c.oid = l.relation
+                    WHERE l.pid = pg_backend_pid()
+                      AND l.mode IN ('RowExclusiveLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock')
+                      AND c.relname IN ('orders_order', 'payments_paymentattempt', 'inventory_inventory')
+                    """
+                )
+                observed_locks.append(cursor.fetchone()[0])
+            return {'id': 'order_Phase4Boundary', 'amount': amount_paise, 'currency': currency}
+
+        with patch.object(RazorpayGateway, 'create_gateway_order', side_effect=_fake_create_order):
+            create_res = self.client.post(
+                self.payment_create_url,
+                {'order_number': order.order_number},
+                format='json',
+            )
+        self.assertEqual(create_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(observed_create_tx, [False])
+        self.assertEqual(observed_locks, [0])
+
+        attempt = PaymentAttempt.objects.get(order=order, gateway_order_id='order_Phase4Boundary')
+        self.assertFalse(attempt.operation_token)
+        self.assertTrue(
+            PaymentAttemptAuditLog.objects.filter(
+                payment_attempt=attempt,
+                action=PaymentAttemptAuditLog.Action.GATEWAY_ORDER_CREATED,
+            ).exists()
+        )
+
+        def _fake_fetch_payment(payment_id):
+            observed_verify_tx.append(connection.in_atomic_block)
+            return {
+                'id': payment_id,
+                'order_id': 'order_Phase4Boundary',
+                'amount': int(order.total * 100),
+                'currency': 'INR',
+                'status': 'captured',
+                'method': 'upi',
+                'secret_token_should_strip': 'sensitive',
+            }
+
+        sig = hmac.new(
+            TEST_RAZORPAY_SETTINGS['RAZORPAY_KEY_SECRET'].encode('utf-8'),
+            b'order_Phase4Boundary|pay_Phase4Boundary',
+            hashlib.sha256,
+        ).hexdigest()
+        with patch.object(RazorpayGateway, 'fetch_payment', side_effect=_fake_fetch_payment):
+            verify_res = self.client.post(
+                self.payment_verify_url,
+                {
+                    'order_number': order.order_number,
+                    'razorpay_order_id': 'order_Phase4Boundary',
+                    'razorpay_payment_id': 'pay_Phase4Boundary',
+                    'razorpay_signature': sig,
+                },
+                format='json',
+            )
+        self.assertEqual(verify_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(verify_res.data['captured'])
+        self.assertEqual(observed_verify_tx, [False])
+
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.status, PaymentAttempt.Status.CAPTURED)
+        self.assertFalse(attempt.verification_token)
+        self.assertEqual(attempt.provider_response_metadata.get('method'), 'upi')
+        self.assertNotIn('secret_token_should_strip', attempt.provider_response_metadata)
+
+    def test_concurrent_expiry_vs_late_capture_preserves_consistent_invariant(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from django.db import close_old_connections, connections
+        from payments.services import expire_unpaid_order_with_outcome
+        from rest_framework.test import APIClient
+
+        order = self._make_order('p4-conc-exp-1')
+        attempt = PaymentAttempt.objects.create(
+            order=order,
+            gateway=PaymentAttempt.Gateway.RAZORPAY,
+            gateway_order_id='order_ConcExpCap1',
+            amount=order.total,
+            amount_paise=int(order.total * 100),
+            currency='INR',
+            status=PaymentAttempt.Status.CREATED,
+        )
+        Order.objects.filter(pk=order.pk).update(
+            payment_expires_at=timezone.now() - timedelta(minutes=10)
+        )
+        sig = hmac.new(
+            TEST_RAZORPAY_SETTINGS['RAZORPAY_KEY_SECRET'].encode('utf-8'),
+            b'order_ConcExpCap1|pay_ConcExpCap1',
+            hashlib.sha256,
+        ).hexdigest()
+        barrier = threading.Barrier(2)
+
+        def _exp_worker():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=5)
+                return expire_unpaid_order_with_outcome(order.id, require_past_deadline=True)
+            finally:
+                connections.close_all()
+
+        def _cap_worker():
+            close_old_connections()
+            try:
+                c = APIClient()
+                c.force_authenticate(user=self.customer.user)
+                barrier.wait(timeout=5)
+                return c.post(
+                    self.payment_verify_url,
+                    {
+                        'order_number': order.order_number,
+                        'razorpay_order_id': 'order_ConcExpCap1',
+                        'razorpay_payment_id': 'pay_ConcExpCap1',
+                        'razorpay_signature': sig,
+                    },
+                    format='json',
+                ).status_code
+            finally:
+                connections.close_all()
+
+        with patch.object(
+            RazorpayGateway,
+            'fetch_payment',
+            return_value={
+                'id': 'pay_ConcExpCap1',
+                'order_id': 'order_ConcExpCap1',
+                'amount': int(order.total * 100),
+                'currency': 'INR',
+                'status': 'captured',
+            },
+        ):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_exp = pool.submit(_exp_worker)
+                f_cap = pool.submit(_cap_worker)
+                exp_outcome = f_exp.result(timeout=15)
+                cap_code = f_cap.result(timeout=15)
+
+        order.refresh_from_db()
+        attempt.refresh_from_db()
+        inv = Inventory.objects.get(variant=self.variant)
+
+        if exp_outcome == 'expired':
+            # Expiry won first -> verify returned 410, order stayed CANCELLED, stock RELEASED, attempt NEEDS_RECOVERY
+            self.assertEqual(cap_code, status.HTTP_410_GONE)
+            self.assertEqual(order.order_status, Order.OrderStatus.CANCELLED)
+            self.assertEqual(order.stock_state, Order.StockState.RELEASED)
+            self.assertEqual(attempt.status, PaymentAttempt.Status.NEEDS_RECOVERY)
+            self.assertEqual(inv.reserved_stock, 0)
+        else:
+            # Capture won first -> order stays PENDING while PAID, stock stays RESERVED
+            self.assertEqual(cap_code, status.HTTP_200_OK)
+            self.assertEqual(order.order_status, Order.OrderStatus.PENDING)
+            self.assertEqual(order.payment_status, Order.PaymentStatus.PAID)
+            self.assertEqual(order.stock_state, Order.StockState.RESERVED)
+            self.assertEqual(attempt.status, PaymentAttempt.Status.CAPTURED)
+            self.assertEqual(inv.reserved_stock, 1)
+

@@ -1,17 +1,19 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from decimal import Decimal
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, close_old_connections
 from django.db.models import F
-from django.test import RequestFactory
+from django.test import RequestFactory, override_settings
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase, APITransactionTestCase
 from catalogue.models import Brand, Category, Product, ProductVariant
 from orders.lifecycle import transition_order_status
-from orders.models import Order, OrderItem
+from orders.models import DeliveryZone, Order, OrderItem, ServiceablePinCode
 from .admin import (
     InventoryAdmin,
     InventoryAdminForm,
@@ -60,12 +62,13 @@ def _create_catalogue_fixture():
     return product, variant_a, variant_b, inactive_variant
 
 
-def _checkout_payload(items, *, fulfilment='home_delivery'):
+def _checkout_payload(items, *, fulfilment='home_delivery', payment_method='razorpay'):
     payload = {
         'customer_name': 'Amina Khan',
         'customer_mobile': '9876543210',
         'customer_email': '',
         'fulfilment_method': fulfilment,
+        'payment_method': payment_method,
         'items': items,
     }
     if fulfilment == 'home_delivery':
@@ -76,6 +79,11 @@ def _checkout_payload(items, *, fulfilment='home_delivery'):
             'city': 'Pune',
             'state': 'Maharashtra',
             'pin_code': '411001',
+        })
+    elif fulfilment == 'store_pickup':
+        payload.update({
+            'pickup_date': (timezone.localdate() + timedelta(days=1)).isoformat(),
+            'pickup_time': '14:00',
         })
     return payload
 
@@ -280,11 +288,23 @@ class InventoryModelAndServiceTests(APITestCase):
         self.assertFalse(mov_admin.has_delete_permission(request))
 
 
+@override_settings(
+    RAZORPAY_ENABLED=True,
+    RAZORPAY_KEY_ID='rzp_test_inv',
+    RAZORPAY_KEY_SECRET='rzp_sec_inv',
+)
 class OrderInventoryIntegrationTests(APITestCase):
     def setUp(self):
         self.product, self.variant_a, self.variant_b, self.inactive_variant = (
             _create_catalogue_fixture()
         )
+        zone = DeliveryZone.objects.create(
+            name='Pune Local Zone',
+            slug='inv-pune-zone',
+            delivery_charge=Decimal('0.00'),
+            is_active=True,
+        )
+        ServiceablePinCode.objects.create(pin_code='411001', zone=zone, is_active=True)
         self.inv_a = Inventory.objects.create(
             variant=self.variant_a,
             on_hand_stock=5,
@@ -300,6 +320,10 @@ class OrderInventoryIntegrationTests(APITestCase):
             is_configured=True,
         )
         self.url = reverse('order-create')
+        from customers.models import Customer
+
+        self.customer, _ = Customer.get_or_create_for_email('invbuyer@gmail.com')
+        self.client.force_authenticate(user=self.customer.user)
         User = get_user_model()
         self.admin_user = User.objects.create_superuser(
             username='lifecycle_admin',
@@ -460,6 +484,8 @@ class OrderInventoryIntegrationTests(APITestCase):
         )
         self.assertEqual(delivery_res.status_code, status.HTTP_201_CREATED)
         delivery_order = Order.objects.get(order_number=delivery_res.data['order_number'])
+        Order.objects.filter(pk=delivery_order.pk).update(payment_status=Order.PaymentStatus.PAID)
+        delivery_order.refresh_from_db()
 
         for next_status in (
             Order.OrderStatus.CONFIRMED,
@@ -503,6 +529,8 @@ class OrderInventoryIntegrationTests(APITestCase):
         )
         self.assertEqual(pickup_res.status_code, status.HTTP_201_CREATED)
         pickup_order = Order.objects.get(order_number=pickup_res.data['order_number'])
+        Order.objects.filter(pk=pickup_order.pk).update(payment_status=Order.PaymentStatus.PAID)
+        pickup_order.refresh_from_db()
 
         for next_status in (
             Order.OrderStatus.CONFIRMED,
@@ -533,6 +561,7 @@ class OrderInventoryIntegrationTests(APITestCase):
             customer_name='Legacy Buyer',
             customer_mobile='9876543210',
             fulfilment_method=Order.FulfilmentMethod.HOME_DELIVERY,
+            payment_method=Order.PaymentMethod.PAY_ON_DELIVERY,
             building_details='Flat 1',
             street_locality='Road 1',
             area='Camp',
@@ -574,6 +603,7 @@ class OrderInventoryIntegrationTests(APITestCase):
             customer_name='Legacy Cancel',
             customer_mobile='9876543210',
             fulfilment_method=Order.FulfilmentMethod.STORE_PICKUP,
+            payment_method=Order.PaymentMethod.PAY_ON_DELIVERY,
             subtotal=Decimal('32000.00'),
             delivery_charge=Decimal('0.00'),
             total=Decimal('32000.00'),
@@ -601,6 +631,11 @@ class OrderInventoryIntegrationTests(APITestCase):
         self.assertEqual(InventoryMovement.objects.filter(order=legacy_cancel).count(), 0)
 
 
+@override_settings(
+    RAZORPAY_ENABLED=True,
+    RAZORPAY_KEY_ID='rzp_test_conc_inv',
+    RAZORPAY_KEY_SECRET='rzp_sec_conc_inv',
+)
 class ConcurrentCheckoutReservationTests(APITransactionTestCase):
     def test_concurrent_checkouts_do_not_oversell_last_unit(self):
         product, variant_a, _, _ = _create_catalogue_fixture()
@@ -613,6 +648,10 @@ class ConcurrentCheckoutReservationTests(APITransactionTestCase):
         )
 
         url = reverse('order-create')
+        from customers.models import Customer
+
+        cust_1, _ = Customer.get_or_create_for_email('concurrent1@gmail.com')
+        cust_2, _ = Customer.get_or_create_for_email('concurrent2@gmail.com')
         payload = _checkout_payload(
             [{'product_id': product.id, 'variant_id': variant_a.id, 'quantity': 1}],
             fulfilment='store_pickup',
@@ -622,6 +661,8 @@ class ConcurrentCheckoutReservationTests(APITransactionTestCase):
             close_old_connections()
             try:
                 client = self.client_class()
+                buyer = cust_1 if _idx == 0 else cust_2
+                client.force_authenticate(user=buyer.user)
                 response = client.post(url, payload, format='json')
                 return response.status_code, response.data
             finally:

@@ -3,14 +3,18 @@ import logging
 from django.contrib.auth import login, logout
 from django.middleware.csrf import get_token
 from django.utils.decorators import method_decorator
-from django.views.decorators.csrf import ensure_csrf_cookie
+from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from .email_otp import EmailDeliveryError
-
-logger = logging.getLogger(__name__)
+from .google_auth import (
+    GoogleAuthError,
+    authenticate_with_google,
+    get_google_oauth_client_id,
+    link_google_account_to_customer,
+)
 from .otp import (
     OTPError,
     issue_otp,
@@ -20,6 +24,8 @@ from .otp import (
 )
 from .security import (
     CustomerSessionAuthentication,
+    GoogleAuthRateThrottle,
+    GoogleLinkRateThrottle,
     IsActiveCustomer,
     OTPRequestRateThrottle,
     OTPVerifyRateThrottle,
@@ -28,9 +34,12 @@ from .security import (
 from .serializers import (
     CustomerProfileUpdateSerializer,
     CustomerSerializer,
+    GoogleCredentialSerializer,
     RequestOTPSerializer,
     VerifyOTPSerializer,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _get_client_ip(request):
@@ -68,6 +77,22 @@ class CSRFTokenAPIView(APIView):
 
     def get(self, request):
         return Response({'csrfToken': get_token(request)})
+
+
+class AuthConfigAPIView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        client_id = get_google_oauth_client_id()
+        return Response(
+            {
+                'google_sign_in_enabled': bool(client_id),
+                'google_oauth_client_id': client_id,
+                'email_otp_enabled': True,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class RequestOTPAPIView(APIView):
@@ -131,7 +156,47 @@ class VerifyOTPAPIView(APIView):
             customer.user,
             backend='django.contrib.auth.backends.ModelBackend',
         )
+        request.session.cycle_key()
         # Ensure a fresh CSRF token cookie is issued after session rotation
+        get_token(request)
+
+        return Response(
+            {
+                'customer': CustomerSerializer(customer).data,
+                'is_new_customer': is_new_customer,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+@method_decorator(csrf_protect, name='dispatch')
+class GoogleAuthAPIView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [GoogleAuthRateThrottle]
+
+    def post(self, request):
+        serializer = GoogleCredentialSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        credential = serializer.validated_data['credential']
+
+        try:
+            customer, is_new_customer = authenticate_with_google(credential)
+        except GoogleAuthError as exc:
+            return Response(
+                {
+                    'detail': exc.message,
+                    'code': exc.code,
+                },
+                status=exc.status_code,
+            )
+
+        login(
+            request,
+            customer.user,
+            backend='django.contrib.auth.backends.ModelBackend',
+        )
+        request.session.cycle_key()
         get_token(request)
 
         return Response(
@@ -241,6 +306,38 @@ class EmailChangeVerifyOTPAPIView(APIView):
             {
                 'detail': 'Email address verified and updated.',
                 'customer': CustomerSerializer(updated_customer).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class GoogleAccountLinkAPIView(APIView):
+    authentication_classes = [CustomerSessionAuthentication]
+    permission_classes = [IsActiveCustomer]
+    throttle_classes = [GoogleLinkRateThrottle]
+
+    def post(self, request):
+        customer = get_authenticated_customer(request)
+        serializer = GoogleCredentialSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        credential = serializer.validated_data['credential']
+
+        try:
+            link_google_account_to_customer(customer, credential)
+        except GoogleAuthError as exc:
+            return Response(
+                {
+                    'detail': exc.message,
+                    'code': exc.code,
+                },
+                status=exc.status_code,
+            )
+
+        customer.refresh_from_db()
+        return Response(
+            {
+                'detail': 'Google account linked successfully.',
+                'customer': CustomerSerializer(customer).data,
             },
             status=status.HTTP_200_OK,
         )

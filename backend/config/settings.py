@@ -281,12 +281,16 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'otp_request': os.getenv('OTP_REQUEST_IP_THROTTLE', '30/hour'),
         'otp_verify': os.getenv('OTP_VERIFY_IP_THROTTLE', '60/hour'),
+        'google_auth': os.getenv('GOOGLE_AUTH_IP_THROTTLE', '30/hour'),
+        'google_link': os.getenv('GOOGLE_LINK_IP_THROTTLE', '20/hour'),
         'payment_create': os.getenv('PAYMENT_CREATE_IP_THROTTLE', '30/hour'),
         'payment_verify': os.getenv('PAYMENT_VERIFY_IP_THROTTLE', '60/hour'),
         'payment_status': os.getenv('PAYMENT_STATUS_IP_THROTTLE', '120/hour'),
         'payment_upi_utr': os.getenv('PAYMENT_UPI_UTR_IP_THROTTLE', '20/hour'),
         'repair_booking': os.getenv('REPAIR_BOOKING_THROTTLE', '30/hour'),
         'repair_cancel': os.getenv('REPAIR_CANCEL_THROTTLE', '30/hour'),
+        'order_create': os.getenv('ORDER_CREATE_THROTTLE', '30/hour'),
+        'order_create_ip': os.getenv('ORDER_CREATE_IP_THROTTLE', '120/hour'),
     }
 }
 
@@ -299,6 +303,9 @@ def _parse_positive_int(raw_value, default_value):
 
 
 EMAIL_DELIVERY_BACKEND = os.getenv('EMAIL_DELIVERY_BACKEND', '').strip()
+GOOGLE_OAUTH_CLIENT_ID = (
+    os.getenv('GOOGLE_OAUTH_CLIENT_ID', '').strip().strip('"').strip("'").strip()
+)
 BREVO_API_KEY = os.getenv('BREVO_API_KEY', '').strip()
 BREVO_SENDER_EMAIL = os.getenv('BREVO_SENDER_EMAIL', '').strip()
 BREVO_SENDER_NAME = os.getenv('BREVO_SENDER_NAME', 'ISRA MOBILES').strip() or 'ISRA MOBILES'
@@ -354,6 +361,14 @@ RAZORPAY_KEY_SECRET = os.getenv('RAZORPAY_KEY_SECRET', '').strip()
 RAZORPAY_WEBHOOK_SECRET = os.getenv('RAZORPAY_WEBHOOK_SECRET', '').strip()
 RAZORPAY_CURRENCY = os.getenv('RAZORPAY_CURRENCY', 'INR').strip().upper() or 'INR'
 RAZORPAY_TEST_MODE_ONLY = os.getenv('RAZORPAY_TEST_MODE_ONLY', 'True').lower() == 'true'
+RAZORPAY_API_TIMEOUT_SECONDS = _parse_positive_int(
+    os.getenv('RAZORPAY_API_TIMEOUT_SECONDS', '15'),
+    15,
+)
+PAYMENT_OPERATION_LEASE_SECONDS = _parse_positive_int(
+    os.getenv('PAYMENT_OPERATION_LEASE_SECONDS', '30'),
+    30,
+)
 UNPAID_ONLINE_ORDER_EXPIRY_MINUTES = int(
     os.getenv('UNPAID_ONLINE_ORDER_EXPIRY_MINUTES', '30')
 )

@@ -271,12 +271,12 @@ class BrevoEmailProvider(BaseEmailProvider):
             api_key
             or getattr(settings, 'BREVO_API_KEY', '')
             or os.getenv('BREVO_API_KEY', '')
-        ).strip()
+        ).strip().strip('"').strip("'").strip()
         self.sender_email = (
             sender_email
             or getattr(settings, 'BREVO_SENDER_EMAIL', '')
             or os.getenv('BREVO_SENDER_EMAIL', '')
-        ).strip()
+        ).strip().strip('"').strip("'").strip()
         self.sender_name = _sanitize_header_text(
             sender_name
             or getattr(settings, 'BREVO_SENDER_NAME', '')
@@ -303,6 +303,11 @@ class BrevoEmailProvider(BaseEmailProvider):
     def validate_configured(self) -> None:
         if not self.api_key:
             raise EmailProviderNotConfiguredError('Brevo API key is not configured.')
+        if self.api_key.startswith('xsmtpsib-'):
+            raise EmailProviderNotConfiguredError(
+                'BREVO_API_KEY appears to be a Brevo SMTP password (xsmtpsib-...). '
+                'Generate and configure a Brevo v3 API key (xkeysib-...) instead.'
+            )
         if not self.sender_email:
             raise EmailProviderNotConfiguredError('Brevo sender email is not configured.')
         try:
@@ -328,6 +333,9 @@ class BrevoEmailProvider(BaseEmailProvider):
                     return _redact_secrets(detail, (self.api_key,))
         except (TypeError, ValueError):
             pass
+        plain = _sanitize_header_text(redacted, max_length=180)
+        if plain and not plain.startswith('<'):
+            return plain
         return f'HTTP {status_code}'
 
     def _classify_http_error(self, status_code: int, raw_body: str) -> EmailDeliveryError:

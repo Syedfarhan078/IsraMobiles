@@ -15,6 +15,14 @@ class Notification(models.Model):
         ORDER_CANCELLED = 'order_cancelled', 'Order Cancelled'
         PAYMENT_CAPTURED = 'payment_captured', 'Payment Captured'
         PAYMENT_FAILED = 'payment_failed', 'Payment Failed'
+        PAYMENT_RECONCILIATION_REQUIRED = (
+            'payment_reconciliation_required',
+            'Payment Reconciliation Required',
+        )
+        PAYMENT_OUTCOME_UNKNOWN = (
+            'payment_outcome_unknown',
+            'Payment Confirmation Pending',
+        )
 
     customer = models.ForeignKey(
         'customers.Customer',

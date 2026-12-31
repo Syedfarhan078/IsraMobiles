@@ -36,11 +36,13 @@ class PaymentAttempt(models.Model):
 
     class Status(models.TextChoices):
         CREATED = 'created', 'Created'
+        UNKNOWN = 'unknown', 'Outcome Unknown (Verification Pending)'
         AUTHORIZED = 'authorized', 'Authorized (Awaiting Capture)'
         CAPTURED = 'captured', 'Captured'
         FAILED = 'failed', 'Failed'
         EXPIRED = 'expired', 'Expired'
         NEEDS_RECOVERY = 'needs_recovery', 'Captured After Expiry (Recovery Needed)'
+        RECOVERY_RESOLVED = 'recovery_resolved', 'Late Payment Recovery Resolved'
 
     reference = models.CharField(
         max_length=40,
@@ -83,6 +85,39 @@ class PaymentAttempt(models.Model):
     failure_reason = models.TextField(blank=True)
     verified_via = models.CharField(max_length=30, blank=True)
     verified_at = models.DateTimeField(null=True, blank=True)
+    operation_token = models.CharField(max_length=64, blank=True, default='')
+    operation_started_at = models.DateTimeField(null=True, blank=True)
+    verification_token = models.CharField(max_length=64, blank=True, default='')
+    verification_started_at = models.DateTimeField(null=True, blank=True)
+    provider_response_metadata = models.JSONField(default=dict, blank=True)
+    unknown_reason = models.TextField(blank=True, default='')
+    unknown_since = models.DateTimeField(null=True, blank=True)
+    refund_reference = models.CharField(
+        max_length=100,
+        blank=True,
+        default='',
+        help_text='Provider refund confirmation / reference ID (e.g. rfnd_...).',
+    )
+    refund_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    refund_confirmed_at = models.DateTimeField(null=True, blank=True)
+    recovery_note = models.TextField(
+        blank=True,
+        default='',
+        help_text='Internal administrator reconciliation note for late-payment recovery.',
+    )
+    recovery_resolved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='resolved_payment_attempts',
+    )
+    recovery_resolved_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -96,6 +131,11 @@ class PaymentAttempt(models.Model):
                 fields=['order'],
                 condition=Q(status='created'),
                 name='unique_active_created_attempt_per_order',
+            ),
+            models.UniqueConstraint(
+                fields=['order'],
+                condition=Q(status='unknown'),
+                name='unique_active_unknown_attempt_per_order',
             ),
             models.CheckConstraint(
                 condition=Q(amount_paise__gt=0),
@@ -143,7 +183,10 @@ class WebhookEvent(models.Model):
         default=ProcessingStatus.RECEIVED,
     )
     note = models.CharField(max_length=255, blank=True)
+    attempt_count = models.PositiveIntegerField(default=1)
+    payload_summary = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    last_attempt_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         ordering = ['-created_at', '-id']
@@ -290,6 +333,19 @@ class ManualUPIPayment(models.Model):
         related_name='reviewed_upi_payments',
     )
     reviewed_at = models.DateTimeField(null=True, blank=True)
+    refund_reference = models.CharField(
+        max_length=100,
+        blank=True,
+        default='',
+        help_text='Bank / UPI refund UTR / transaction reference for verified customer refunds.',
+    )
+    refund_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    refund_confirmed_at = models.DateTimeField(null=True, blank=True)
     submitted_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -370,6 +426,14 @@ class ManualUPIPaymentAuditLog(models.Model):
     )
     utr_snapshot = models.CharField(max_length=64)
     expected_amount = models.DecimalField(max_digits=10, decimal_places=2)
+    refund_reference = models.CharField(max_length=100, blank=True, default='')
+    refund_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    refund_confirmed_at = models.DateTimeField(null=True, blank=True)
     actor = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -394,3 +458,77 @@ class ManualUPIPaymentAuditLog(models.Model):
 
     def __str__(self):
         return f'{self.order.order_number} · {self.action} · {self.utr_snapshot}'
+
+
+class PaymentAttemptAuditLog(models.Model):
+    """Append-only audit trail for late online gateway payment recovery flagging & resolution."""
+
+    class Action(models.TextChoices):
+        GATEWAY_ORDER_CREATED = 'gateway_order_created', 'Gateway Order Created'
+        OUTCOME_UNKNOWN = 'outcome_unknown', 'Outcome Unknown (Timeout / Network Ambiguity)'
+        PAYMENT_AUTHORIZED = 'payment_authorized', 'Payment Authorized at Gateway'
+        PAYMENT_CAPTURED = 'payment_captured', 'Payment Captured & Verified'
+        PAYMENT_FAILED = 'payment_failed', 'Payment Failed / Rejected'
+        PAYMENT_EXPIRED = 'payment_expired', 'Payment Attempt Expired'
+        RECOVERY_CHECKED = 'recovery_checked', 'Staff Re-Queried Provider State'
+        RECOVERY_FLAGGED = 'recovery_flagged', 'Flagged Late Gateway Payment for Recovery'
+        RECOVERY_RESOLVED = 'recovery_resolved', 'Admin Resolved Late Gateway Payment Recovery'
+
+    payment_attempt = models.ForeignKey(
+        PaymentAttempt,
+        on_delete=models.CASCADE,
+        related_name='audit_logs',
+    )
+    order = models.ForeignKey(
+        'orders.Order',
+        on_delete=models.CASCADE,
+        related_name='payment_attempt_audit_logs',
+    )
+    action = models.CharField(
+        max_length=30,
+        choices=Action.choices,
+        db_index=True,
+    )
+    previous_status = models.CharField(
+        max_length=25,
+        choices=PaymentAttempt.Status.choices,
+        blank=True,
+    )
+    new_status = models.CharField(
+        max_length=25,
+        choices=PaymentAttempt.Status.choices,
+    )
+    gateway_payment_id = models.CharField(max_length=100, blank=True)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    refund_reference = models.CharField(max_length=100, blank=True, default='')
+    refund_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    refund_confirmed_at = models.DateTimeField(null=True, blank=True)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='payment_attempt_audit_events',
+    )
+    note = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['created_at', 'id']
+        verbose_name = 'Payment Attempt Audit Log'
+        verbose_name_plural = 'Payment Attempt Audit Logs'
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None and not self._state.adding:
+            raise ValueError(
+                'PaymentAttemptAuditLog entries are append-only and cannot be modified.'
+            )
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f'{self.order.order_number} · {self.action} · {self.gateway_payment_id or self.payment_attempt.reference}'

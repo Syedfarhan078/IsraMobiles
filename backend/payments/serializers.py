@@ -88,6 +88,7 @@ class PaymentFailureSerializer(serializers.Serializer):
 
 class PaymentAttemptSafeSerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    is_outcome_unknown = serializers.SerializerMethodField()
 
     class Meta:
         model = PaymentAttempt
@@ -100,11 +101,17 @@ class PaymentAttemptSafeSerializer(serializers.ModelSerializer):
             'currency',
             'status',
             'status_display',
+            'is_outcome_unknown',
+            'unknown_reason',
+            'unknown_since',
             'failure_code',
             'failure_reason',
             'verified_at',
             'created_at',
         ]
+
+    def get_is_outcome_unknown(self, obj):
+        return obj.status == PaymentAttempt.Status.UNKNOWN
 
 
 class ManualUPIUTRSubmitSerializer(serializers.Serializer):

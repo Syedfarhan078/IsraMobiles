@@ -203,6 +203,7 @@ class BrevoWebhookAPIView(APIView):
 
         processed = 0
         duplicates = 0
+        unmatched = 0
 
         for item in events:
             if not isinstance(item, dict):
@@ -243,18 +244,21 @@ class BrevoWebhookAPIView(APIView):
                         duplicates += 1
                         continue
 
-                    outbox_entry = (
-                        EmailOutbox.objects
-                        .select_for_update()
-                        .filter(
-                            Q(provider_message_id=raw_msg_id)
-                            | Q(provider_message_id=clean_msg_id)
-                            | Q(provider_message_id=f'<{clean_msg_id}>')
+                    outbox_entry = None
+                    if recipient:
+                        outbox_entry = (
+                            EmailOutbox.objects
+                            .select_for_update()
+                            .filter(
+                                Q(provider_message_id=raw_msg_id)
+                                | Q(provider_message_id=clean_msg_id)
+                                | Q(provider_message_id=f'<{clean_msg_id}>'),
+                                provider_name='brevo',
+                                recipient_email__iexact=recipient,
+                            )
+                            .order_by('-created_at')
+                            .first()
                         )
-                        .filter(Q(provider_name='brevo') | Q(provider_name=''))
-                        .order_by('-created_at')
-                        .first()
-                    )
 
                     if outbox_entry is not None:
                         webhook_event.outbox_entry = outbox_entry
@@ -292,7 +296,9 @@ class BrevoWebhookAPIView(APIView):
                                         'updated_at',
                                     ]
                                 )
-                    processed += 1
+                        processed += 1
+                    else:
+                        unmatched += 1
             except IntegrityError:
                 duplicates += 1
 
@@ -301,6 +307,7 @@ class BrevoWebhookAPIView(APIView):
                 'status': 'ok',
                 'processed': processed,
                 'duplicates': duplicates,
+                'unmatched': unmatched,
             },
             status=status.HTTP_200_OK,
         )

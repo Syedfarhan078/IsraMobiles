@@ -285,7 +285,16 @@ def verify_and_update_customer_email(customer, new_email, raw_otp):
             )
 
         locked_customer.email = normalized_email
-        locked_customer.save(update_fields=['email', 'updated_at'])
+        locked_customer.is_email_verified = True
+        locked_customer.email_verified_at = timezone.now()
+        locked_customer.save(
+            update_fields=[
+                'email',
+                'is_email_verified',
+                'email_verified_at',
+                'updated_at',
+            ]
+        )
         locked_customer.user.email = normalized_email
         locked_customer.user.save(update_fields=['email'])
         return locked_customer, None

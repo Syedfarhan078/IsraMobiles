@@ -1,21 +1,73 @@
+from decimal import Decimal
 from django import forms
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied, ValidationError as DjangoValidationError
 from django.utils.html import format_html
+from .gateway import PaymentConfigurationError, PaymentGatewayError, PaymentGatewayTimeoutError
 from .models import (
     ManualUPIPayment,
     ManualUPIPaymentAuditLog,
     MerchantUPIQRConfig,
     PaymentAttempt,
+    PaymentAttemptAuditLog,
     WebhookEvent,
 )
 from .services import (
     PaymentExpiredError,
     PaymentStateError,
     approve_manual_upi_payment,
+    reconcile_unknown_payment_attempt,
     reject_manual_upi_payment,
     resolve_manual_upi_recovery,
+    validate_refund_evidence,
 )
+
+
+@admin.action(
+    description='Check & reconcile UNKNOWN Razorpay payment(s) via gateway API'
+)
+def reconcile_selected_unknown_attempts(modeladmin, request, queryset):
+    if not (request.user and request.user.is_active and request.user.is_staff):
+        raise PermissionDenied('Only active staff administrators can reconcile gateway payments.')
+
+    reconciled = 0
+    for attempt in queryset.select_related('order'):
+        if attempt.status != PaymentAttempt.Status.UNKNOWN:
+            modeladmin.message_user(
+                request,
+                f'{attempt.reference} ({attempt.order.order_number}): skipped (status is {attempt.get_status_display()}).',
+                level=messages.INFO,
+            )
+            continue
+        try:
+            updated_attempt, _, outcome = reconcile_unknown_payment_attempt(
+                attempt,
+                admin_user=request.user,
+            )
+            reconciled += 1
+            modeladmin.message_user(
+                request,
+                f'{updated_attempt.reference} ({updated_attempt.order.order_number}): reconciled -> {outcome} ({updated_attempt.get_status_display()}).',
+                level=messages.SUCCESS,
+            )
+        except (
+            PaymentStateError,
+            PaymentGatewayTimeoutError,
+            PaymentGatewayError,
+            PaymentConfigurationError,
+        ) as exc:
+            msg = getattr(exc, 'message', None) or str(exc)
+            modeladmin.message_user(
+                request,
+                f'{attempt.reference} ({attempt.order.order_number}): {msg}',
+                level=messages.ERROR,
+            )
+    if reconciled == 0:
+        modeladmin.message_user(
+            request,
+            'No UNKNOWN payment attempts were transitioned.',
+            level=messages.WARNING,
+        )
 
 
 @admin.register(PaymentAttempt)
@@ -50,14 +102,25 @@ class PaymentAttemptAdmin(admin.ModelAdmin):
         'amount_paise',
         'currency',
         'status',
+        'operation_started_at',
+        'verification_started_at',
+        'unknown_reason',
+        'unknown_since',
+        'provider_response_metadata',
         'failure_code',
         'failure_reason',
         'verified_via',
         'verified_at',
+        'recovery_note',
+        'refund_reference',
+        'refund_amount',
+        'refund_confirmed_at',
+        'recovery_resolved_by',
+        'recovery_resolved_at',
         'created_at',
         'updated_at',
     )
-    actions = None
+    actions = [reconcile_selected_unknown_attempts]
 
     @admin.display(description='Order', ordering='order__order_number')
     def order_number(self, obj):
@@ -81,8 +144,10 @@ class WebhookEventAdmin(admin.ModelAdmin):
         'event_type',
         'event_id',
         'processing_status',
+        'attempt_count',
         'gateway_order_id',
         'gateway_payment_id',
+        'last_attempt_at',
         'note',
     )
     list_filter = ('gateway', 'event_type', 'processing_status', 'created_at')
@@ -102,6 +167,9 @@ class WebhookEventAdmin(admin.ModelAdmin):
         'gateway_payment_id',
         'payment_attempt',
         'processing_status',
+        'attempt_count',
+        'last_attempt_at',
+        'payload_summary',
         'note',
         'created_at',
     )
@@ -186,6 +254,9 @@ class ManualUPIPaymentAuditLogInline(admin.TabularInline):
         'new_status',
         'utr_snapshot',
         'expected_amount',
+        'refund_reference',
+        'refund_amount',
+        'refund_confirmed_at',
         'actor',
         'note',
     )
@@ -230,6 +301,33 @@ class ManualUPIPaymentAdminForm(forms.ModelForm):
         label='Admin Audit Note (Internal)',
         help_text='Mandatory when resolving late payment recovery; recorded append-only in ManualUPIPaymentAuditLog.',
     )
+    refund_reference_input = forms.CharField(
+        required=False,
+        max_length=120,
+        label='Refund UTR / Bank Reference',
+        help_text='Mandatory when resolving as Refunded (must differ from incoming payment UTR and order reference).',
+    )
+    refund_amount_input = forms.DecimalField(
+        required=False,
+        max_digits=10,
+        decimal_places=2,
+        min_value=Decimal('0.01'),
+        label='Refund Amount (Rs.)',
+        help_text='Mandatory when resolving as Refunded (must be > 0 and <= expected amount).',
+    )
+    refund_confirmed_at_input = forms.DateTimeField(
+        required=False,
+        input_formats=[
+            '%Y-%m-%dT%H:%M',
+            '%Y-%m-%dT%H:%M:%S',
+            '%Y-%m-%d %H:%M:%S',
+            '%Y-%m-%d %H:%M',
+            '%Y-%m-%dT%H:%M:%S%z',
+            '%Y-%m-%dT%H:%M:%S.%f%z',
+        ],
+        label='Refund Confirmed At (YYYY-MM-DD HH:MM)',
+        help_text='Mandatory when resolving as Refunded (cannot be in the future).',
+    )
     rejection_reason_input = forms.CharField(
         required=False,
         max_length=255,
@@ -271,8 +369,24 @@ class ManualUPIPaymentAdminForm(forms.ModelForm):
                 if not reconciliation_note:
                     self.add_error(
                         'reconciliation_note',
-                        'Enter a recovery audit note (for example: refund UTR or replacement order number).',
+                        'Enter a recovery audit note (for example: refund reason or replacement order number).',
                     )
+                if decision == 'resolve_recovery_refunded':
+                    try:
+                        validate_refund_evidence(
+                            is_razorpay=False,
+                            expected_amount=self.instance.expected_amount,
+                            existing_refs=(
+                                self.instance.utr_number,
+                                self.instance.reference,
+                                self.instance.order.order_number,
+                            ),
+                            refund_reference=(cleaned.get('refund_reference_input') or '').strip(),
+                            refund_amount=cleaned.get('refund_amount_input'),
+                            refund_confirmed_at=cleaned.get('refund_confirmed_at_input'),
+                        )
+                    except DjangoValidationError as exc:
+                        self.add_error(None, exc)
         if decision == 'reject_utr' and not rejection_reason:
             self.add_error(
                 'rejection_reason_input',
@@ -350,6 +464,9 @@ class ManualUPIPaymentAdmin(admin.ModelAdmin):
         'merchant_upi_id_snapshot',
         'rejection_reason',
         'review_note',
+        'refund_reference',
+        'refund_amount',
+        'refund_confirmed_at',
         'reviewed_by',
         'reviewed_at',
         'submitted_at',
@@ -385,9 +502,15 @@ class ManualUPIPaymentAdmin(admin.ModelAdmin):
                 'fields': (
                     'verification_decision',
                     'reconciliation_note',
+                    'refund_reference_input',
+                    'refund_amount_input',
+                    'refund_confirmed_at_input',
                     'rejection_reason_input',
                     'rejection_reason',
                     'review_note',
+                    'refund_reference',
+                    'refund_amount',
+                    'refund_confirmed_at',
                     'reviewed_by',
                     'reviewed_at',
                     'updated_at',
@@ -490,11 +613,17 @@ class ManualUPIPaymentAdmin(admin.ModelAdmin):
                     admin_user=request.user,
                     resolution=resolution,
                     review_note=note,
+                    refund_reference=(form.cleaned_data.get('refund_reference_input') or '').strip(),
+                    refund_amount=form.cleaned_data.get('refund_amount_input'),
+                    refund_confirmed_at=form.cleaned_data.get('refund_confirmed_at_input'),
                 )
                 obj.status = updated_submission.status
                 obj.reviewed_by = updated_submission.reviewed_by
                 obj.reviewed_at = updated_submission.reviewed_at
                 obj.review_note = updated_submission.review_note
+                obj.refund_reference = updated_submission.refund_reference
+                obj.refund_amount = updated_submission.refund_amount
+                obj.refund_confirmed_at = updated_submission.refund_confirmed_at
                 messages.success(
                     request,
                     f'Late payment recovery for {obj.reference} marked resolved ({resolution}). Inventory remained untouched.',
@@ -538,6 +667,8 @@ class ManualUPIPaymentAuditLogAdmin(admin.ModelAdmin):
         'action',
         'utr_snapshot',
         'expected_amount',
+        'refund_reference',
+        'refund_amount',
         'previous_status',
         'new_status',
         'actor',
@@ -547,6 +678,7 @@ class ManualUPIPaymentAuditLogAdmin(admin.ModelAdmin):
         'order__order_number',
         'manual_payment__reference',
         'utr_snapshot',
+        'refund_reference',
     )
     list_select_related = ('order', 'manual_payment', 'actor')
     readonly_fields = (
@@ -557,6 +689,62 @@ class ManualUPIPaymentAuditLogAdmin(admin.ModelAdmin):
         'new_status',
         'utr_snapshot',
         'expected_amount',
+        'refund_reference',
+        'refund_amount',
+        'refund_confirmed_at',
+        'actor',
+        'note',
+        'created_at',
+    )
+    actions = None
+
+    @admin.display(description='Order', ordering='order__order_number')
+    def order_number(self, obj):
+        return obj.order.order_number
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(PaymentAttemptAuditLog)
+class PaymentAttemptAuditLogAdmin(admin.ModelAdmin):
+    list_display = (
+        'created_at',
+        'order_number',
+        'action',
+        'gateway_payment_id',
+        'refund_reference',
+        'amount',
+        'refund_amount',
+        'previous_status',
+        'new_status',
+        'actor',
+    )
+    list_filter = ('action', 'new_status', 'created_at')
+    search_fields = (
+        'order__order_number',
+        'payment_attempt__reference',
+        'gateway_payment_id',
+        'refund_reference',
+    )
+    list_select_related = ('order', 'payment_attempt', 'actor')
+    readonly_fields = (
+        'payment_attempt',
+        'order',
+        'action',
+        'previous_status',
+        'new_status',
+        'gateway_payment_id',
+        'amount',
+        'refund_reference',
+        'refund_amount',
+        'refund_confirmed_at',
         'actor',
         'note',
         'created_at',
