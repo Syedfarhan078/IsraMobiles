@@ -1,3 +1,5 @@
+import logging
+
 from django.contrib.auth import login, logout
 from django.middleware.csrf import get_token
 from django.utils.decorators import method_decorator
@@ -7,6 +9,8 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from .email_otp import EmailDeliveryError
+
+logger = logging.getLogger(__name__)
 from .otp import (
     OTPError,
     issue_otp,
@@ -83,7 +87,13 @@ class RequestOTPAPIView(APIView):
             )
         except OTPError as exc:
             return _otp_error_response(exc)
-        except EmailDeliveryError:
+        except EmailDeliveryError as exc:
+            logger.error(
+                'OTP delivery failed (%s, HTTP %s): %s',
+                type(exc).__name__,
+                getattr(exc, 'status_code', None),
+                exc,
+            )
             return _email_unavailable_response()
 
         return Response(
@@ -187,7 +197,13 @@ class EmailChangeRequestOTPAPIView(APIView):
             )
         except OTPError as exc:
             return _otp_error_response(exc)
-        except EmailDeliveryError:
+        except EmailDeliveryError as exc:
+            logger.error(
+                'Email-change OTP delivery failed (%s, HTTP %s): %s',
+                type(exc).__name__,
+                getattr(exc, 'status_code', None),
+                exc,
+            )
             return _email_unavailable_response()
 
         return Response(

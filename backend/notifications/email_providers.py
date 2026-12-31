@@ -333,7 +333,7 @@ class BrevoEmailProvider(BaseEmailProvider):
     def _classify_http_error(self, status_code: int, raw_body: str) -> EmailDeliveryError:
         detail = self._safe_error_message(raw_body, status_code)
         if status_code in (401, 403):
-            logger.error('Brevo API authentication rejected (HTTP %s)', status_code)
+            logger.error('Brevo API authentication rejected (HTTP %s): %s', status_code, detail)
             return EmailProviderPermanentError(
                 'Email provider authentication failed.',
                 status_code=status_code,
@@ -382,6 +382,7 @@ class BrevoEmailProvider(BaseEmailProvider):
                 'api-key': self.api_key,
                 'Content-Type': 'application/json',
                 'Accept': 'application/json',
+                'User-Agent': 'Mozilla/5.0 (compatible; ISRA-MOBILES-Backend/1.0)',
             },
             method='POST',
         )
