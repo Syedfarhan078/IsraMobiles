@@ -4,11 +4,12 @@ import io
 import json
 from unittest.mock import patch
 from django.core.cache import cache
+from django.db import connection
 from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.test import APIClient, APITestCase
+from rest_framework.test import APIClient, APITestCase, APITransactionTestCase
 from catalogue.models import Category, Product, ProductVariant
 from inventory.models import Inventory
 from orders.models import Order
@@ -612,3 +613,105 @@ class CustomerAuthAPITests(APITestCase):
             HTTP_X_CSRFTOKEN=csrf_token,
         )
         self.assertEqual(with_csrf.status_code, status.HTTP_200_OK)
+
+
+class Phase2AOtpDeliveryArchitectureTests(APITransactionTestCase):
+    def setUp(self):
+        InMemoryEmailOTPProvider.outbox.clear()
+        self.request_otp_url = reverse('auth-request-otp')
+        self.verify_otp_url = reverse('auth-verify-otp')
+
+    @override_settings(
+        EMAIL_DELIVERY_BACKEND='brevo',
+        BREVO_API_KEY='xkeysib-secret-otp-token',
+        BREVO_SENDER_EMAIL='no-reply@isramobiles.in',
+        BREVO_SENDER_NAME='ISRA MOBILES',
+        GOOGLE_APPS_SCRIPT_OTP_URL='https://script.google.com/macros/s/demo/exec',
+        GOOGLE_APPS_SCRIPT_OTP_SECRET='apps-secret',
+    )
+    def test_otp_persisted_before_http_send_runs_outside_transaction_and_uses_brevo_only(self):
+        observed_state = {}
+
+        def fake_urlopen(request_obj, timeout=10):
+            observed_state['in_atomic'] = connection.in_atomic_block
+            observed_state['otp_count_during_http'] = EmailOTP.objects.filter(
+                email='otptxn@gmail.com',
+                is_invalidated=False,
+            ).count()
+            observed_state['url'] = request_obj.full_url
+            observed_state['api_key'] = request_obj.headers.get('Api-key')
+            return _FakeHTTPResponse(201, {'messageId': '<brevo-otp-1@isramobiles>'})
+
+        with patch(
+            'customers.email_otp.urllib.request.urlopen',
+            side_effect=fake_urlopen,
+        ):
+            res = self.client.post(
+                self.request_otp_url,
+                {'email': 'otptxn@gmail.com'},
+                format='json',
+            )
+
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertFalse(observed_state['in_atomic'])
+        self.assertEqual(observed_state['otp_count_during_http'], 1)
+        self.assertEqual(observed_state['url'], 'https://api.brevo.com/v3/smtp/email')
+        self.assertEqual(observed_state['api_key'], 'xkeysib-secret-otp-token')
+
+    @override_settings(
+        EMAIL_DELIVERY_BACKEND='brevo',
+        BREVO_API_KEY='xkeysib-secret-otp-token',
+        BREVO_SENDER_EMAIL='no-reply@isramobiles.in',
+        GOOGLE_APPS_SCRIPT_OTP_URL='https://script.google.com/macros/s/demo/exec',
+        GOOGLE_APPS_SCRIPT_OTP_SECRET='apps-secret',
+    )
+    def test_brevo_otp_failure_invalidates_otp_and_never_falls_back_to_apps_script(self):
+        called_urls = []
+
+        def fake_urlopen(request_obj, timeout=10):
+            called_urls.append(request_obj.full_url)
+            raise TimeoutError('read timed out')
+
+        with patch('customers.email_otp.urllib.request.urlopen', side_effect=fake_urlopen):
+            res = self.client.post(
+                self.request_otp_url,
+                {'email': 'failotp@gmail.com'},
+                format='json',
+            )
+
+        self.assertEqual(res.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertEqual(called_urls, ['https://api.brevo.com/v3/smtp/email'])
+        otp_row = EmailOTP.objects.get(email='failotp@gmail.com')
+        self.assertTrue(otp_row.is_invalidated)
+        self.assertFalse(otp_row.is_used)
+
+    @override_settings(
+        DEBUG=False,
+        EMAIL_DELIVERY_BACKEND='brevo',
+        BREVO_API_KEY='',
+        BREVO_SENDER_EMAIL='',
+    )
+    def test_unconfigured_brevo_backend_fails_safely_before_creating_otp(self):
+        res = self.client.post(
+            self.request_otp_url,
+            {'email': 'nobrevokey@gmail.com'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertEqual(EmailOTP.objects.count(), 0)
+
+    @override_settings(
+        EMAIL_DELIVERY_BACKEND='console',
+        DEBUG=True,
+    )
+    def test_console_otp_never_logs_raw_otp_in_logger(self):
+        with self.assertLogs('notifications.email_providers', level='INFO') as captured:
+            res = self.client.post(
+                self.request_otp_url,
+                {'email': 'devlog@gmail.com'},
+                format='json',
+            )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        combined = '\n'.join(captured.output)
+        self.assertNotIn('->', combined)
+        self.assertRegex(combined, r'Development OTP issued for devlog@gmail\.com')

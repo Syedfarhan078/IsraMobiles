@@ -1,5 +1,6 @@
 from django.urls import path
 from .views import (
+    BrevoWebhookAPIView,
     NotificationListAPIView,
     NotificationMarkAllReadAPIView,
     NotificationMarkReadAPIView,
@@ -22,5 +23,10 @@ urlpatterns = [
         'notifications/<int:notification_id>/read/',
         NotificationMarkReadAPIView.as_view(),
         name='notification-mark-read',
+    ),
+    path(
+        'notifications/webhooks/brevo/',
+        BrevoWebhookAPIView.as_view(),
+        name='brevo-webhook',
     ),
 ]

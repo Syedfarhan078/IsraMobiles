@@ -1588,3 +1588,134 @@ class ManualUPIQRPaymentTests(APITestCase):
                 resolution='refunded',
                 review_note='Unauthorized check',
             )
+
+
+@override_settings(
+    EMAIL_DELIVERY_BACKEND='in_memory',
+    SHOP_OWNER_EMAIL='owner@isramobiles.test',
+)
+class PaymentOutboxLifecycleEmailTests(APITestCase):
+    def setUp(self):
+        from customers.email_otp import InMemoryEmailOTPProvider
+        InMemoryEmailOTPProvider.outbox.clear()
+        self.cat = Category.objects.create(name='Phones', slug='phones-pay-email')
+        self.product = Product.objects.create(name='Vivo V40', slug='vivo-v40', category=self.cat, is_active=True)
+        self.variant = ProductVariant.objects.create(
+            product=self.product,
+            sku='VV40-256',
+            attributes={'Storage': '256GB'},
+            price=Decimal('34999.00'),
+            is_active=True,
+        )
+        Inventory.objects.create(variant=self.variant, on_hand_stock=5, reserved_stock=0)
+        from django.contrib.auth import get_user_model
+        self.admin_user = get_user_model().objects.create_superuser('paymailadmin', 'payadmin@isra.test', 'AdminPass123!')
+        MerchantUPIQRConfig.objects.create(
+            merchant_name='ISRA MOBILES',
+            upi_id='isramobiles@okicici',
+            qr_image=SimpleUploadedFile('paymail-qr.png', _TEST_PNG_BYTES, content_type='image/png'),
+            is_active=True,
+        )
+        self.order_create_url = reverse('order-create')
+        self.submit_utr_url = reverse('payment-upi-qr-submit-utr')
+
+    def test_upi_rejection_and_unpaid_expiry_emit_outbox_emails_without_internal_review_notes(self):
+        from customers.email_otp import InMemoryEmailOTPProvider
+        from notifications.models import EmailOutbox
+
+        # 1. UPI rejection email to customer excludes admin internal review_note
+        with self.captureOnCommitCallbacks(execute=True):
+            order_res = self.client.post(
+                self.order_create_url,
+                {
+                    'customer_name': 'Sana Fatima',
+                    'customer_mobile': '9876543210',
+                    'customer_email': 'sana@gmail.com',
+                    'fulfilment_method': 'home_delivery',
+                    'payment_method': 'upi_qr',
+                    'building_details': '12B',
+                    'street_locality': 'Residency Road',
+                    'area': 'Central',
+                    'city': 'Bengaluru',
+                    'state': 'Karnataka',
+                    'pin_code': '560025',
+                    'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
+                },
+                format='json',
+            )
+            self.assertEqual(order_res.status_code, status.HTTP_201_CREATED)
+            utr_res = self.client.post(
+                self.submit_utr_url,
+                {
+                    'order_number': order_res.data['order_number'],
+                    'utr_number': '510099998888',
+                },
+                HTTP_X_ORDER_ACCESS_TOKEN=order_res.data['guest_access_token'],
+                format='json',
+            )
+            self.assertEqual(utr_res.status_code, status.HTTP_201_CREATED)
+
+        order = Order.objects.get(order_number=order_res.data['order_number'])
+        sub = ManualUPIPayment.objects.get(order=order)
+        InMemoryEmailOTPProvider.outbox.clear()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            reject_manual_upi_payment(
+                sub,
+                admin_user=self.admin_user,
+                rejection_reason='UTR mismatch on statement.',
+                review_note='SECRET_INTERNAL_BANK_AUDIT_NOTE',
+            )
+
+        self.assertEqual(len(InMemoryEmailOTPProvider.outbox), 1)
+        rej_mail = InMemoryEmailOTPProvider.outbox[0]
+        self.assertEqual(rej_mail['to'], 'sana@gmail.com')
+        self.assertIn('UTR mismatch on statement.', rej_mail['text'])
+        self.assertNotIn('SECRET_INTERNAL_BANK_AUDIT_NOTE', rej_mail['text'])
+        self.assertTrue(
+            EmailOutbox.objects.filter(
+                order=order,
+                event_type='upi_payment_rejected',
+                status=EmailOutbox.Status.ACCEPTED_BY_PROVIDER,
+            ).exists()
+        )
+
+        # 2. Unpaid order auto-expiry emits order_expired_cancelled email
+        InMemoryEmailOTPProvider.outbox.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            exp_res = self.client.post(
+                self.order_create_url,
+                {
+                    'customer_name': 'Expired Buyer',
+                    'customer_mobile': '9876543211',
+                    'customer_email': 'expired@gmail.com',
+                    'fulfilment_method': 'home_delivery',
+                    'payment_method': 'upi_qr',
+                    'building_details': '14A',
+                    'street_locality': 'Residency Road',
+                    'area': 'Central',
+                    'city': 'Bengaluru',
+                    'state': 'Karnataka',
+                    'pin_code': '560025',
+                    'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
+                },
+                format='json',
+            )
+        from payments.services import expire_unpaid_order
+
+        exp_order = Order.objects.get(order_number=exp_res.data['order_number'])
+        InMemoryEmailOTPProvider.outbox.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            expire_unpaid_order(exp_order, reason='UPI window elapsed.')
+
+        self.assertEqual(len(InMemoryEmailOTPProvider.outbox), 1)
+        exp_mail = InMemoryEmailOTPProvider.outbox[0]
+        self.assertEqual(exp_mail['to'], 'expired@gmail.com')
+        self.assertIn('Expired & Cancelled', exp_mail['subject'])
+        self.assertTrue(
+            EmailOutbox.objects.filter(
+                order=exp_order,
+                event_type='order_expired_cancelled',
+                status=EmailOutbox.Status.ACCEPTED_BY_PROVIDER,
+            ).exists()
+        )

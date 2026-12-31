@@ -3,10 +3,99 @@ import logging
 import os
 import re
 from django.conf import settings
-from customers.email_otp import EmailDeliveryError, get_email_otp_provider
+from django.db import transaction
+from notifications.email_providers import EmailProviderPermanentError
+from notifications.models import EmailOutbox
+from notifications.outbox import (
+    dispatch_email_outbox_entries,
+    queue_email_outbox_event,
+)
 from .models import Order
 
 logger = logging.getLogger(__name__)
+
+_CUSTOMER_LIFECYCLE_CONTENT = {
+    'order_confirmed': {
+        'eyebrow': 'ISRA MOBILES // ORDER CONFIRMED',
+        'subject': 'ISRA MOBILES — Order Confirmed ({order_number})',
+        'heading': 'Your order is confirmed',
+        'intro': (
+            'Hi {customer_name}, we have confirmed your order {order_number} and are preparing it next.'
+        ),
+    },
+    'order_ready_for_pickup': {
+        'eyebrow': 'ISRA MOBILES // READY FOR PICKUP',
+        'subject': 'ISRA MOBILES — Ready for Store Pickup ({order_number})',
+        'heading': 'Your order is ready for pickup',
+        'intro': (
+            'Hi {customer_name}, your order {order_number} is ready to collect from the ISRA MOBILES store.'
+        ),
+    },
+    'order_shipped': {
+        'eyebrow': 'ISRA MOBILES // ORDER SHIPPED',
+        'subject': 'ISRA MOBILES — Order Shipped ({order_number})',
+        'heading': 'Your order has been shipped',
+        'intro': (
+            'Hi {customer_name}, your order {order_number} is on the way.'
+        ),
+    },
+    'order_delivered': {
+        'eyebrow': 'ISRA MOBILES // ORDER DELIVERED',
+        'subject': 'ISRA MOBILES — Order Delivered ({order_number})',
+        'heading': 'Your order has been delivered',
+        'intro': (
+            'Hi {customer_name}, your order {order_number} has been marked as delivered. Thank you for shopping with ISRA MOBILES.'
+        ),
+    },
+    'order_picked_up': {
+        'eyebrow': 'ISRA MOBILES // ORDER PICKED UP',
+        'subject': 'ISRA MOBILES — Order Picked Up ({order_number})',
+        'heading': 'Your order has been picked up',
+        'intro': (
+            'Hi {customer_name}, your store pickup for order {order_number} is complete. Thank you for visiting ISRA MOBILES.'
+        ),
+    },
+    'order_cancelled': {
+        'eyebrow': 'ISRA MOBILES // ORDER CANCELLED',
+        'subject': 'ISRA MOBILES — Order Cancelled ({order_number})',
+        'heading': 'Your order has been cancelled',
+        'intro': (
+            'Hi {customer_name}, your order {order_number} has been cancelled and any active stock reservation has been released.'
+        ),
+    },
+    'order_expired_cancelled': {
+        'eyebrow': 'ISRA MOBILES // PAYMENT WINDOW EXPIRED',
+        'subject': 'ISRA MOBILES — Order Expired & Cancelled ({order_number})',
+        'heading': 'Unpaid order cancelled after payment window expired',
+        'intro': (
+            'Hi {customer_name}, payment was not completed within the checkout window for order {order_number}, so the order was automatically cancelled and reserved stock has been released.'
+        ),
+    },
+    'upi_payment_rejected': {
+        'eyebrow': 'ISRA MOBILES // UPI PAYMENT UPDATE',
+        'subject': 'ISRA MOBILES — UPI Payment Verification Update ({order_number})',
+        'heading': 'UPI reference could not be matched',
+        'intro': (
+            'Hi {customer_name}, we could not match your submitted UPI payment reference for order {order_number} with our merchant statement yet. Open your order page to submit a valid reference or check payment details.'
+        ),
+    },
+}
+
+OWNER_ALERT_EVENTS = (
+    'order_placed',
+    'payment_captured',
+    'upi_utr_submitted',
+)
+
+CUSTOMER_SUPPRESSED_EVENTS = (
+    'upi_utr_submitted',
+)
+
+PAYMENT_EVENTS = (
+    'payment_captured',
+    'upi_utr_submitted',
+    'upi_payment_rejected',
+)
 
 
 def get_shop_owner_emails():
@@ -159,25 +248,9 @@ def _render_order_text(*, heading, intro, detail_rows, items, order):
     return '\n'.join(lines)
 
 
-def build_customer_order_email(order, *, event='order_placed'):
+def build_customer_order_email(order, *, event='order_placed', extra_context=None):
     items = list(order.items.all())
-    is_paid_event = event == 'payment_captured'
-
-    subject = (
-        f'ISRA MOBILES — Payment Confirmed & Order {order.order_number}'
-        if is_paid_event
-        else f'ISRA MOBILES — Order Confirmation ({order.order_number})'
-    )
-    heading = (
-        'Payment received — your order is confirmed!'
-        if is_paid_event
-        else 'Thank you for your order with ISRA MOBILES.'
-    )
-    intro = (
-        f'Hi {order.customer_name}, we have confirmed your online payment for order {order.order_number}.'
-        if is_paid_event
-        else f'Hi {order.customer_name}, we have received your order {order.order_number}. Our team will keep you updated via mobile or account portal.'
-    )
+    context = extra_context if isinstance(extra_context, dict) else {}
 
     detail_rows = [
         ('Order Number', order.order_number),
@@ -185,8 +258,39 @@ def build_customer_order_email(order, *, event='order_placed'):
         ('Payment Method', order.get_payment_method_display()),
         ('Payment Status', order.get_payment_status_display()),
         ('Customer Mobile', f'+91 {order.customer_mobile}'),
-        *_build_fulfilment_lines(order),
     ]
+
+    if context.get('submission_ref'):
+        detail_rows.append(('Submission Reference', str(context['submission_ref'])))
+    if context.get('rejection_reason'):
+        detail_rows.append(('Verification Reason', str(context['rejection_reason'])))
+    if context.get('customer_note'):
+        detail_rows.append(('Status Update Note', str(context['customer_note'])))
+
+    detail_rows.extend(_build_fulfilment_lines(order))
+
+    if event in _CUSTOMER_LIFECYCLE_CONTENT:
+        template = _CUSTOMER_LIFECYCLE_CONTENT[event]
+        subject = template['subject'].format(order_number=order.order_number)
+        heading = template['heading']
+        intro = template['intro'].format(
+            customer_name=order.customer_name,
+            order_number=order.order_number,
+        )
+        eyebrow = template['eyebrow']
+    elif event == 'payment_captured':
+        eyebrow = 'ISRA MOBILES // PAYMENT CONFIRMED'
+        subject = f'ISRA MOBILES — Payment Confirmed & Order {order.order_number}'
+        heading = 'Payment received — your order is confirmed!'
+        intro = f'Hi {order.customer_name}, we have confirmed your online payment for order {order.order_number}.'
+    else:
+        eyebrow = 'ISRA MOBILES // ORDER CONFIRMATION'
+        subject = f'ISRA MOBILES — Order Confirmation ({order.order_number})'
+        heading = 'Thank you for your order with ISRA MOBILES.'
+        intro = (
+            f'Hi {order.customer_name}, we have received your order {order.order_number}. '
+            'Our team will keep you updated via mobile or account portal.'
+        )
 
     return {
         'subject': subject,
@@ -198,7 +302,7 @@ def build_customer_order_email(order, *, event='order_placed'):
             order=order,
         ),
         'html': _render_order_html(
-            eyebrow='ISRA MOBILES // ORDER CONFIRMATION',
+            eyebrow=eyebrow,
             heading=heading,
             intro=intro,
             order=order,
@@ -249,7 +353,7 @@ def build_owner_order_email(order, *, event='order_placed', extra_rows=None):
         ('Customer Email', get_customer_order_email(order) or 'Not provided'),
         ('Payment Method', order.get_payment_method_display()),
         ('Payment Status', order.get_payment_status_display()),
-        *(extra_rows or []),
+        *[tuple(row) for row in (extra_rows or [])],
         *_build_fulfilment_lines(order),
     ]
 
@@ -273,8 +377,108 @@ def build_owner_order_email(order, *, event='order_placed', extra_rows=None):
     }
 
 
+def render_order_outbox_email(outbox_entry: EmailOutbox) -> tuple[str, str, str]:
+    order = (
+        Order.objects
+        .select_related('customer')
+        .prefetch_related('items')
+        .filter(pk=outbox_entry.order_id)
+        .first()
+    )
+    if order is None:
+        raise EmailProviderPermanentError('Referenced order record no longer exists.')
+
+    context = outbox_entry.context_data if isinstance(outbox_entry.context_data, dict) else {}
+    if outbox_entry.audience == EmailOutbox.Audience.STAFF:
+        msg = build_owner_order_email(
+            order,
+            event=outbox_entry.event_type,
+            extra_rows=context.get('extra_rows') or None,
+        )
+    else:
+        msg = build_customer_order_email(
+            order,
+            event=outbox_entry.event_type,
+            extra_context=context,
+        )
+
+    return msg['subject'], msg['text'], msg['html']
+
+
+def queue_order_email_notifications(
+    order,
+    *,
+    event: str = 'order_placed',
+    extra_rows=None,
+    context_data=None,
+    entity_suffix: str = '',
+    schedule_on_commit: bool = True,
+):
+    """
+    Create idempotent EmailOutbox entries inside an order/payment transaction
+    and schedule external HTTP dispatch strictly on transaction commit.
+    """
+    if order is None or getattr(order, 'pk', None) is None:
+        return []
+
+    source_app = (
+        EmailOutbox.SourceApp.PAYMENTS
+        if event in PAYMENT_EVENTS
+        else EmailOutbox.SourceApp.ORDERS
+    )
+    source_entity_id = f'order:{order.id}{entity_suffix}'[:80]
+    base_context = dict(context_data) if isinstance(context_data, dict) else {}
+    if extra_rows:
+        base_context['extra_rows'] = [[str(k), str(v)] for k, v in extra_rows]
+
+    queued_ids = []
+    customer_email = get_customer_order_email(order)
+    if customer_email and event not in CUSTOMER_SUPPRESSED_EVENTS:
+        norm_cust = customer_email.strip().lower()
+        cust_context = {
+            key: value
+            for key, value in base_context.items()
+            if key != 'extra_rows'
+        }
+        entry, created = queue_email_outbox_event(
+            idempotency_key=f'{source_app}:{source_entity_id}:{event}:customer:{norm_cust}',
+            source_app=source_app,
+            source_entity_id=source_entity_id,
+            event_type=event,
+            audience=EmailOutbox.Audience.CUSTOMER,
+            recipient_email=norm_cust,
+            customer=getattr(order, 'customer', None),
+            order=order,
+            context_data=cust_context,
+        )
+        if created or entry.status == EmailOutbox.Status.PENDING:
+            queued_ids.append(entry.id)
+
+    if event in OWNER_ALERT_EVENTS:
+        for owner_email in get_shop_owner_emails():
+            norm_owner = owner_email.strip().lower()
+            entry, created = queue_email_outbox_event(
+                idempotency_key=f'{source_app}:{source_entity_id}:{event}:staff:{norm_owner}',
+                source_app=source_app,
+                source_entity_id=source_entity_id,
+                event_type=event,
+                audience=EmailOutbox.Audience.STAFF,
+                recipient_email=norm_owner,
+                customer=None,
+                order=order,
+                context_data=base_context,
+            )
+            if created or entry.status == EmailOutbox.Status.PENDING:
+                queued_ids.append(entry.id)
+
+    if queued_ids and schedule_on_commit:
+        transaction.on_commit(lambda ids=list(queued_ids): dispatch_email_outbox_entries(ids))
+
+    return queued_ids
+
+
 def send_order_emails(order_id, *, event='order_placed', extra_rows=None):
-    """Deliver order emails safely to both customer and shop owner without breaking checkout."""
+    """Queue and dispatch order emails safely via EmailOutbox."""
     order = (
         Order.objects
         .select_related('customer')
@@ -285,62 +489,30 @@ def send_order_emails(order_id, *, event='order_placed', extra_rows=None):
     if order is None:
         return {'customer_sent': False, 'owner_sent_count': 0}
 
-    try:
-        provider = get_email_otp_provider()
-    except EmailDeliveryError as exc:
-        logger.warning('Order email provider unavailable for %s: %s', order.order_number, exc)
-        return {'customer_sent': False, 'owner_sent_count': 0}
-
-    customer_sent = False
-    owner_sent_count = 0
-
-    customer_email = get_customer_order_email(order)
-    if customer_email and event != 'upi_utr_submitted':
-        customer_msg = build_customer_order_email(order, event=event)
-        try:
-            provider.send_email(
-                to=customer_email,
-                subject=customer_msg['subject'],
-                text=customer_msg['text'],
-                html=customer_msg['html'],
-                metadata={
-                    'kind': 'order_customer',
-                    'order_number': order.order_number,
-                    'event': event,
-                },
-            )
-            customer_sent = True
-        except Exception as exc:
-            logger.warning(
-                'Failed sending customer order email for %s: %s',
-                order.order_number,
-                exc,
-            )
-
-    owner_emails = get_shop_owner_emails()
-    if owner_emails:
-        owner_msg = build_owner_order_email(order, event=event, extra_rows=extra_rows)
-        for owner_email in owner_emails:
-            try:
-                provider.send_email(
-                    to=owner_email,
-                    subject=owner_msg['subject'],
-                    text=owner_msg['text'],
-                    html=owner_msg['html'],
-                    metadata={
-                        'kind': 'order_owner',
-                        'order_number': order.order_number,
-                        'event': event,
-                    },
-                )
-                owner_sent_count += 1
-            except Exception as exc:
-                logger.warning(
-                    'Failed sending shop owner order email for %s: %s',
-                    order.order_number,
-                    exc,
-                )
-
+    queued_ids = queue_order_email_notifications(
+        order,
+        event=event,
+        extra_rows=extra_rows,
+        schedule_on_commit=False,
+    )
+    results = dispatch_email_outbox_entries(queued_ids)
+    accepted_statuses = (
+        EmailOutbox.Status.ACCEPTED_BY_PROVIDER,
+        EmailOutbox.Status.DELIVERED,
+    )
+    customer_sent = any(
+        entry is not None
+        and entry.audience == EmailOutbox.Audience.CUSTOMER
+        and entry.status in accepted_statuses
+        for entry in results
+    )
+    owner_sent_count = sum(
+        1
+        for entry in results
+        if entry is not None
+        and entry.audience == EmailOutbox.Audience.STAFF
+        and entry.status in accepted_statuses
+    )
     return {
         'customer_sent': customer_sent,
         'owner_sent_count': owner_sent_count,

@@ -290,6 +290,25 @@ REST_FRAMEWORK = {
     }
 }
 
+def _parse_positive_int(raw_value, default_value):
+    try:
+        parsed = int(str(raw_value).strip())
+        return parsed if parsed > 0 else default_value
+    except (TypeError, ValueError):
+        return default_value
+
+
+EMAIL_DELIVERY_BACKEND = os.getenv('EMAIL_DELIVERY_BACKEND', '').strip()
+BREVO_API_KEY = os.getenv('BREVO_API_KEY', '').strip()
+BREVO_SENDER_EMAIL = os.getenv('BREVO_SENDER_EMAIL', '').strip()
+BREVO_SENDER_NAME = os.getenv('BREVO_SENDER_NAME', 'ISRA MOBILES').strip() or 'ISRA MOBILES'
+BREVO_REPLY_TO_EMAIL = os.getenv('BREVO_REPLY_TO_EMAIL', '').strip()
+BREVO_API_TIMEOUT_SECONDS = _parse_positive_int(
+    os.getenv('BREVO_API_TIMEOUT_SECONDS', '10'),
+    10,
+)
+BREVO_WEBHOOK_TOKEN = os.getenv('BREVO_WEBHOOK_TOKEN', '').strip()
+
 OTP_DELIVERY_BACKEND = os.getenv('OTP_DELIVERY_BACKEND', '').strip()
 EMAIL_OTP_DELIVERY_BACKEND = os.getenv('EMAIL_OTP_DELIVERY_BACKEND', '').strip()
 GOOGLE_APPS_SCRIPT_OTP_URL = os.getenv('GOOGLE_APPS_SCRIPT_OTP_URL', '').strip()

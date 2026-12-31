@@ -6,7 +6,17 @@ from inventory.services import (
     release_reserved_stock_for_order,
 )
 from notifications.services import notify_order_status_changed
+from .emails import queue_order_email_notifications
 from .models import Order, OrderStatusHistory
+
+ORDER_STATUS_TO_EMAIL_EVENT = {
+    Order.OrderStatus.CONFIRMED: 'order_confirmed',
+    Order.OrderStatus.READY_FOR_PICKUP: 'order_ready_for_pickup',
+    Order.OrderStatus.SHIPPED: 'order_shipped',
+    Order.OrderStatus.DELIVERED: 'order_delivered',
+    Order.OrderStatus.PICKED_UP: 'order_picked_up',
+    Order.OrderStatus.CANCELLED: 'order_cancelled',
+}
 
 HOME_DELIVERY_TRANSITIONS = {
     Order.OrderStatus.PENDING: (
@@ -138,6 +148,7 @@ def transition_order_status(
     changed_by=None,
     note='',
     is_customer_visible=False,
+    is_auto_expired=False,
 ):
     with transaction.atomic():
         locked_order = Order.objects.select_for_update().get(pk=order.pk)
@@ -187,6 +198,17 @@ def transition_order_status(
         )
 
         notify_order_status_changed(locked_order, history_entry=history_entry)
+
+        email_event = ORDER_STATUS_TO_EMAIL_EVENT.get(new_status)
+        if new_status == Order.OrderStatus.CANCELLED and is_auto_expired:
+            email_event = 'order_expired_cancelled'
+        if email_event:
+            customer_note = history_entry.note if history_entry.is_customer_visible else ''
+            queue_order_email_notifications(
+                locked_order,
+                event=email_event,
+                context_data={'customer_note': customer_note} if customer_note else {},
+            )
 
     order.order_status = locked_order.order_status
     order.stock_state = locked_order.stock_state

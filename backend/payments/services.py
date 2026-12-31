@@ -13,7 +13,7 @@ from notifications.services import (
     notify_payment_captured,
     notify_payment_failed,
 )
-from orders.emails import send_order_emails
+from orders.emails import queue_order_email_notifications, send_order_emails
 from orders.lifecycle import transition_order_status
 from orders.models import Order, OrderStatusHistory
 from .gateway import (
@@ -142,6 +142,7 @@ def expire_unpaid_order(order, *, reason=None):
             changed_by=None,
             note=cancel_note,
             is_customer_visible=True,
+            is_auto_expired=True,
         )
         return True
 
@@ -176,11 +177,9 @@ def _mark_payment_captured(
         order.payment_status = Order.PaymentStatus.PAID
         order.save(update_fields=['payment_status', 'updated_at'])
         notify_payment_captured(order)
-        transaction.on_commit(
-            lambda order_id=order.id: send_order_emails(
-                order_id,
-                event='payment_captured',
-            )
+        queue_order_email_notifications(
+            order,
+            event='payment_captured',
         )
 
 
@@ -1001,17 +1000,16 @@ def submit_manual_upi_utr(order, *, raw_utr, payer_note=''):
                     or 'Customer submitted UPI reference after order expiry/cancellation. Reserved stock released; manual recovery required.'
                 ),
             )
-            transaction.on_commit(
-                lambda order_id=locked_order.id, sub_ref=expired_submission.reference, utr=expired_submission.utr_number, amt=expired_submission.expected_amount: send_order_emails(
-                    order_id,
-                    event='upi_utr_submitted',
-                    extra_rows=[
-                        ('URGENT RECOVERY', 'Late UTR submitted AFTER order expiry/cancellation (stock released).'),
-                        ('Submission Reference', sub_ref),
-                        ('Submitted UTR / Ref', utr),
-                        ('Expected Amount', f'Rs. {amt:.2f}'),
-                    ],
-                )
+            queue_order_email_notifications(
+                locked_order,
+                event='upi_utr_submitted',
+                entity_suffix=f':utr:{expired_submission.id}',
+                extra_rows=[
+                    ('URGENT RECOVERY', 'Late UTR submitted AFTER order expiry/cancellation (stock released).'),
+                    ('Submission Reference', expired_submission.reference),
+                    ('Submitted UTR / Ref', expired_submission.utr_number),
+                    ('Expected Amount', f'Rs. {expired_submission.expected_amount:.2f}'),
+                ],
             )
             expired_order = locked_order
         else:
@@ -1050,16 +1048,15 @@ def submit_manual_upi_utr(order, *, raw_utr, payer_note=''):
                 note=sanitized_note or 'Customer submitted UPI reference for manual verification.',
             )
 
-            transaction.on_commit(
-                lambda order_id=locked_order.id, sub_ref=submission.reference, utr=submission.utr_number, amt=submission.expected_amount: send_order_emails(
-                    order_id,
-                    event='upi_utr_submitted',
-                    extra_rows=[
-                        ('Submission Reference', sub_ref),
-                        ('Submitted UTR / Ref', utr),
-                        ('Expected Amount', f'Rs. {amt:.2f}'),
-                    ],
-                )
+            queue_order_email_notifications(
+                locked_order,
+                event='upi_utr_submitted',
+                entity_suffix=f':utr:{submission.id}',
+                extra_rows=[
+                    ('Submission Reference', submission.reference),
+                    ('Submitted UTR / Ref', submission.utr_number),
+                    ('Expected Amount', f'Rs. {submission.expected_amount:.2f}'),
+                ],
             )
 
     if expired_submission is not None:
@@ -1201,11 +1198,9 @@ def approve_manual_upi_payment(manual_payment, *, admin_user, review_note=''):
             )
 
             notify_payment_captured(locked_order)
-            transaction.on_commit(
-                lambda order_id=locked_order.id: send_order_emails(
-                    order_id,
-                    event='payment_captured',
-                )
+            queue_order_email_notifications(
+                locked_order,
+                event='payment_captured',
             )
 
     if recovery_flagged_submission is not None:
@@ -1355,6 +1350,15 @@ def reject_manual_upi_payment(
         )
 
         notify_manual_upi_rejected(locked_order, locked_submission)
+        queue_order_email_notifications(
+            locked_order,
+            event='upi_payment_rejected',
+            entity_suffix=f':utr:{locked_submission.id}',
+            context_data={
+                'submission_ref': locked_submission.reference,
+                'rejection_reason': cleaned_reason,
+            },
+        )
 
     return locked_submission, locked_order
 

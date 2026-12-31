@@ -3,10 +3,10 @@ import re
 import secrets
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Sum
 from django.utils import timezone
-from .email_otp import get_email_otp_provider
+from .email_otp import EmailDeliveryError, get_email_otp_provider
 from .models import Customer, EmailOTP
 
 OTP_FORMAT_REGEX = re.compile(r'^\d{6}$')
@@ -68,48 +68,58 @@ def verify_otp_hash(identifier, raw_otp, otp_hash):
 def issue_otp(email, requested_ip=None):
     normalized_email = str(email or '').strip().lower()
     cfg = _get_otp_settings()
-    now = timezone.now()
-
-    latest_otp = (
-        EmailOTP.objects
-        .filter(email=normalized_email)
-        .order_by('-created_at')
-        .first()
-    )
-    if latest_otp is not None:
-        elapsed = (now - latest_otp.created_at).total_seconds()
-        if elapsed < cfg['cooldown_seconds']:
-            retry_after = max(1, int(cfg['cooldown_seconds'] - elapsed + 0.999))
-            raise OTPCooldownError(
-                f'Please wait {retry_after} seconds before requesting another OTP.',
-                retry_after=retry_after,
-            )
-
-    window_start = now - timedelta(seconds=cfg['request_window_seconds'])
-    recent_request_count = EmailOTP.objects.filter(
-        email=normalized_email,
-        created_at__gte=window_start,
-    ).count()
-    if recent_request_count >= cfg['request_max_per_window']:
-        raise OTPRateLimitError(
-            'Too many OTP requests for this email address. Please try again later.',
-            retry_after=cfg['request_window_seconds'],
-        )
+    provider = get_email_otp_provider()
+    # Fail fast if email delivery backend is unconfigured before creating OTP records.
+    provider.validate_configured()
 
     raw_otp = generate_secure_otp()
     otp_hash = hash_otp(normalized_email, raw_otp)
-    expires_at = now + timedelta(seconds=cfg['expiry_seconds'])
-    expiry_minutes = max(1, cfg['expiry_seconds'] // 60)
-    provider = get_email_otp_provider()
 
     with transaction.atomic():
+        if connection.vendor == 'postgresql':
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    'SELECT pg_advisory_xact_lock(hashtext(%s))',
+                    [f'email_otp:{normalized_email}'],
+                )
+
+        now = timezone.now()
+        latest_otp = (
+            EmailOTP.objects
+            .filter(email=normalized_email)
+            .order_by('-created_at')
+            .first()
+        )
+        if latest_otp is not None:
+            elapsed = (now - latest_otp.created_at).total_seconds()
+            if elapsed < cfg['cooldown_seconds']:
+                retry_after = max(1, int(cfg['cooldown_seconds'] - elapsed + 0.999))
+                raise OTPCooldownError(
+                    f'Please wait {retry_after} seconds before requesting another OTP.',
+                    retry_after=retry_after,
+                )
+
+        window_start = now - timedelta(seconds=cfg['request_window_seconds'])
+        recent_request_count = EmailOTP.objects.filter(
+            email=normalized_email,
+            created_at__gte=window_start,
+        ).count()
+        if recent_request_count >= cfg['request_max_per_window']:
+            raise OTPRateLimitError(
+                'Too many OTP requests for this email address. Please try again later.',
+                retry_after=cfg['request_window_seconds'],
+            )
+
+        expires_at = now + timedelta(seconds=cfg['expiry_seconds'])
+        expiry_minutes = max(1, cfg['expiry_seconds'] // 60)
+
         EmailOTP.objects.select_for_update().filter(
             email=normalized_email,
             is_used=False,
             is_invalidated=False,
         ).update(is_invalidated=True)
 
-        EmailOTP.objects.create(
+        otp_record = EmailOTP.objects.create(
             email=normalized_email,
             otp_hash=otp_hash,
             expires_at=expires_at,
@@ -117,8 +127,17 @@ def issue_otp(email, requested_ip=None):
             requested_ip=requested_ip,
         )
 
-        # Deliver inside transaction so provider failures roll back un-delivered OTPs
+    # Deliver strictly outside any open DB transaction or row/advisory lock.
+    try:
         provider.send_otp(normalized_email, raw_otp, expiry_minutes=expiry_minutes)
+    except EmailDeliveryError:
+        with transaction.atomic():
+            EmailOTP.objects.filter(
+                pk=otp_record.pk,
+                is_used=False,
+                is_invalidated=False,
+            ).update(is_invalidated=True)
+        raise
 
     return {
         'cooldown_seconds': cfg['cooldown_seconds'],

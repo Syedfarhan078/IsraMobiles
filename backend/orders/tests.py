@@ -890,3 +890,203 @@ class StorePickupScheduleAndOrderEmailTests(APITestCase):
                 format='json',
             )
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+
+
+@override_settings(
+    EMAIL_DELIVERY_BACKEND='in_memory',
+    SHOP_OWNER_EMAIL='owner1@isramobiles.test, owner2@isramobiles.test',
+    REPAIR_STAFF_EMAIL='',
+)
+class OrderOutboxAndLifecycleEmailTests(APITestCase):
+    def setUp(self):
+        InMemoryEmailOTPProvider.outbox.clear()
+        self.category = Category.objects.create(name='Smartphones', slug='smartphones-outbox')
+        self.product = Product.objects.create(
+            name='Redmi Note 14',
+            slug='redmi-note-14',
+            category=self.category,
+            is_active=True,
+        )
+        self.variant = ProductVariant.objects.create(
+            product=self.product,
+            sku='RN14-128-BLK',
+            attributes={'Storage': '128GB'},
+            price=Decimal('19999.00'),
+            is_active=True,
+        )
+        Inventory.objects.create(
+            variant=self.variant,
+            on_hand_stock=10,
+            reserved_stock=0,
+        )
+        self.order_create_url = reverse('order-create')
+
+    def test_order_lifecycle_emails_multi_owner_isolation_and_internal_notes_excluded(self):
+        from notifications.models import EmailOutbox
+        from orders.emails import queue_order_email_notifications
+        from orders.lifecycle import transition_order_status
+
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(
+                self.order_create_url,
+                {
+                    'customer_name': 'Imran Siddiqui',
+                    'customer_mobile': '9876543210',
+                    'customer_email': 'imran@gmail.com',
+                    'fulfilment_method': 'home_delivery',
+                    'building_details': 'Flat 401',
+                    'street_locality': 'MG Road',
+                    'area': 'Camp',
+                    'city': 'Bengaluru',
+                    'state': 'Karnataka',
+                    'pin_code': '560001',
+                    'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
+                },
+                format='json',
+            )
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        order = Order.objects.get(order_number=res.data['order_number'])
+        # Customer + 2 isolated staff outbox records
+        placed_rows = EmailOutbox.objects.filter(order=order, event_type='order_placed')
+        self.assertEqual(placed_rows.count(), 3)
+        self.assertEqual(
+            set(placed_rows.values_list('recipient_email', flat=True)),
+            {'imran@gmail.com', 'owner1@isramobiles.test', 'owner2@isramobiles.test'},
+        )
+        self.assertTrue(
+            all(row.status == EmailOutbox.Status.ACCEPTED_BY_PROVIDER for row in placed_rows)
+        )
+
+        # Duplicate queueing for same order/event must remain strictly idempotent
+        dup_ids = queue_order_email_notifications(order, event='order_placed', schedule_on_commit=False)
+        self.assertEqual(dup_ids, [])
+        self.assertEqual(placed_rows.count(), 3)
+
+        # Walk through confirmed -> processing (no spam) -> shipped -> delivered with internal notes
+        InMemoryEmailOTPProvider.outbox.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            transition_order_status(
+                order,
+                Order.OrderStatus.CONFIRMED,
+                note='Internal supplier check XYZ',
+                is_customer_visible=False,
+            )
+            transition_order_status(
+                order,
+                Order.OrderStatus.PROCESSING,
+                note='Internal packing desk note',
+                is_customer_visible=False,
+            )
+            transition_order_status(
+                order,
+                Order.OrderStatus.SHIPPED,
+                note='Dispatched via BlueDart AWB123',
+                is_customer_visible=True,
+            )
+            transition_order_status(
+                order,
+                Order.OrderStatus.DELIVERED,
+                note='Delivered at security gate.',
+                is_customer_visible=True,
+            )
+
+        subjects = [mail['subject'] for mail in InMemoryEmailOTPProvider.outbox]
+        combined_text = '\n'.join(mail['text'] for mail in InMemoryEmailOTPProvider.outbox)
+        self.assertEqual(len(subjects), 3)
+        self.assertTrue(any('Confirmed' in s for s in subjects))
+        self.assertTrue(any('Shipped' in s for s in subjects))
+        self.assertTrue(any('Delivered' in s for s in subjects))
+        self.assertNotIn('Internal supplier check XYZ', combined_text)
+        self.assertIn('Dispatched via BlueDart AWB123', combined_text)
+
+    def test_store_pickup_ready_picked_up_and_manual_cancellation_emails(self):
+        InMemoryEmailOTPProvider.outbox.clear()
+        tomorrow = timezone.localdate() + timedelta(days=1)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            res_pickup = self.client.post(
+                self.order_create_url,
+                {
+                    'customer_name': 'Zoya Ali',
+                    'customer_mobile': '9876543211',
+                    'customer_email': 'zoya@gmail.com',
+                    'fulfilment_method': 'store_pickup',
+                    'pickup_date': tomorrow.isoformat(),
+                    'pickup_time': '12:00',
+                    'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
+                },
+                format='json',
+            )
+            res_cancel = self.client.post(
+                self.order_create_url,
+                {
+                    'customer_name': 'Zoya Cancel',
+                    'customer_mobile': '9876543212',
+                    'customer_email': 'zoyacancel@gmail.com',
+                    'fulfilment_method': 'store_pickup',
+                    'pickup_date': tomorrow.isoformat(),
+                    'pickup_time': '13:00',
+                    'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
+                },
+                format='json',
+            )
+
+        from orders.lifecycle import transition_order_status
+
+        pickup_order = Order.objects.get(order_number=res_pickup.data['order_number'])
+        cancel_order = Order.objects.get(order_number=res_cancel.data['order_number'])
+        InMemoryEmailOTPProvider.outbox.clear()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            transition_order_status(pickup_order, Order.OrderStatus.CONFIRMED, is_customer_visible=False)
+            transition_order_status(pickup_order, Order.OrderStatus.PROCESSING, is_customer_visible=False)
+            transition_order_status(pickup_order, Order.OrderStatus.READY_FOR_PICKUP, is_customer_visible=True, note='Ready at counter 2')
+            transition_order_status(pickup_order, Order.OrderStatus.PICKED_UP, is_customer_visible=True)
+            transition_order_status(cancel_order, Order.OrderStatus.CANCELLED, is_customer_visible=True, note='Cancelled on request')
+
+        subjects = [m['subject'] for m in InMemoryEmailOTPProvider.outbox]
+        self.assertTrue(any('Ready for Store Pickup' in s for s in subjects))
+        self.assertTrue(any('Picked Up' in s for s in subjects))
+        self.assertTrue(any('Order Cancelled' in s for s in subjects))
+
+    def test_partial_recipient_failure_keeps_other_recipients_succeeded(self):
+        from unittest.mock import patch
+        from notifications.email_providers import EmailProviderPermanentError, InMemoryEmailProvider
+        from notifications.models import EmailOutbox
+
+        orig_send = InMemoryEmailProvider.send_email
+
+        def selective_send(provider_self, **kwargs):
+            if kwargs.get('to') == 'owner1@isramobiles.test':
+                raise EmailProviderPermanentError('Owner1 mailbox bounced permanently')
+            return orig_send(provider_self, **kwargs)
+
+        with patch.object(InMemoryEmailProvider, 'send_email', new=selective_send):
+            with self.captureOnCommitCallbacks(execute=True):
+                res = self.client.post(
+                    self.order_create_url,
+                    {
+                        'customer_name': 'Partial Delivery Check',
+                        'customer_mobile': '9876543213',
+                        'customer_email': 'partial@gmail.com',
+                        'fulfilment_method': 'home_delivery',
+                        'building_details': '22',
+                        'street_locality': 'Church Street',
+                        'area': 'Central',
+                        'city': 'Bengaluru',
+                        'state': 'Karnataka',
+                        'pin_code': '560001',
+                        'items': [{'product_id': self.product.id, 'variant_id': self.variant.id, 'quantity': 1}],
+                    },
+                    format='json',
+                )
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        order = Order.objects.get(order_number=res.data['order_number'])
+        row_owner1 = EmailOutbox.objects.get(order=order, recipient_email='owner1@isramobiles.test')
+        row_owner2 = EmailOutbox.objects.get(order=order, recipient_email='owner2@isramobiles.test')
+        row_cust = EmailOutbox.objects.get(order=order, recipient_email='partial@gmail.com')
+        self.assertEqual(row_owner1.status, EmailOutbox.Status.FAILED)
+        self.assertEqual(row_owner2.status, EmailOutbox.Status.ACCEPTED_BY_PROVIDER)
+        self.assertEqual(row_cust.status, EmailOutbox.Status.ACCEPTED_BY_PROVIDER)

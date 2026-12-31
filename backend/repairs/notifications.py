@@ -11,6 +11,13 @@ from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
 from customers.email_otp import EmailDeliveryError, get_email_otp_provider
+from notifications.email_providers import EmailProviderPermanentError
+from notifications.models import EmailOutbox
+from notifications.outbox import (
+    MAX_EMAIL_RETRY_ATTEMPTS,
+    dispatch_email_outbox_entry,
+    queue_email_outbox_event,
+)
 from .models import RepairAppointment, RepairNotificationLog
 
 logger = logging.getLogger(__name__)
@@ -429,9 +436,62 @@ def _create_log_if_absent(*, appointment, audience, event_type, recipient_email,
         return RepairNotificationLog.objects.filter(idempotency_key=idempotency_key).first(), False
 
 
+def render_repair_outbox_email(outbox_entry: EmailOutbox) -> tuple[str, str, str]:
+    appointment_id = outbox_entry.repair_appointment_id
+    if appointment_id is None and outbox_entry.repair_log_id:
+        appointment_id = outbox_entry.repair_log.appointment_id
+
+    appointment = (
+        RepairAppointment.objects
+        .select_related('customer', 'customer__user')
+        .filter(pk=appointment_id)
+        .first()
+    )
+    if appointment is None:
+        raise EmailProviderPermanentError('Referenced repair appointment no longer exists.')
+
+    if outbox_entry.audience == EmailOutbox.Audience.CUSTOMER:
+        verified_email = get_verified_customer_email(appointment)
+        if not verified_email:
+            raise EmailProviderPermanentError('Customer account has no verified active email address.')
+        msg = build_customer_repair_email(
+            appointment,
+            event_type=outbox_entry.event_type,
+            context_flags=outbox_entry.context_data,
+        )
+    else:
+        msg = build_staff_repair_alert_email(appointment)
+
+    return msg['subject'], msg['text'], msg['html']
+
+
+def _ensure_outbox_for_repair_log(log_obj: RepairNotificationLog) -> EmailOutbox:
+    existing = EmailOutbox.objects.filter(repair_log=log_obj).first()
+    if existing is not None:
+        return existing
+
+    entry, created = queue_email_outbox_event(
+        idempotency_key=f'repairs:{log_obj.idempotency_key}',
+        source_app=EmailOutbox.SourceApp.REPAIRS,
+        source_entity_id=f'repair:{log_obj.appointment_id}',
+        event_type=log_obj.event_type,
+        audience=log_obj.audience,
+        recipient_email=log_obj.recipient_email,
+        customer=getattr(log_obj.appointment, 'customer', None),
+        repair_appointment=log_obj.appointment,
+        repair_log=log_obj,
+        subject=log_obj.subject,
+        context_data=log_obj.context_flags if isinstance(log_obj.context_flags, dict) else {},
+    )
+    if entry.repair_log_id is None:
+        entry.repair_log = log_obj
+        entry.save(update_fields=['repair_log', 'updated_at'])
+    return entry
+
+
 def queue_booking_created_notifications(appointment):
     """
-    Create persistent notification logs and schedule `on_commit` delivery after booking commits.
+    Create persistent notification logs + EmailOutbox rows and schedule `on_commit` delivery.
 
     Never performs network/email delivery inside an active transaction.
     """
@@ -449,6 +509,7 @@ def queue_booking_created_notifications(appointment):
         if cust_log is not None and (
             created or cust_log.status != RepairNotificationLog.DeliveryStatus.SENT
         ):
+            _ensure_outbox_for_repair_log(cust_log)
             queued_ids.append(cust_log.id)
     else:
         logger.info(
@@ -467,6 +528,7 @@ def queue_booking_created_notifications(appointment):
         if staff_log is not None and (
             created or staff_log.status != RepairNotificationLog.DeliveryStatus.SENT
         ):
+            _ensure_outbox_for_repair_log(staff_log)
             queued_ids.append(staff_log.id)
 
     if queued_ids:
@@ -513,6 +575,7 @@ def queue_status_changed_notification(appointment, *, new_status, actor=None):
         return []
 
     if created or log_obj.status != RepairNotificationLog.DeliveryStatus.SENT:
+        _ensure_outbox_for_repair_log(log_obj)
         transaction.on_commit(
             lambda log_id=log_obj.id: dispatch_repair_notification_logs([log_id])
         )
@@ -521,12 +584,17 @@ def queue_status_changed_notification(appointment, *, new_status, actor=None):
     return []
 
 
-def dispatch_repair_notification_log(log_id, *, allow_retry_failed=False):
+def dispatch_repair_notification_log(
+    log_id,
+    *,
+    allow_retry_failed=False,
+    ignore_backoff=False,
+):
     """
-    Safely claim, send outside DB transactions, and record status for one RepairNotificationLog.
+    Safely claim, send outside DB transactions via shared EmailOutbox,
+    and record status for one RepairNotificationLog.
 
-    Idempotent against already-sent entries and concurrent workers.
-    Never raises delivery exceptions back to callers.
+    Never deletes or re-sends historical SENT logs, and never raises back to callers.
     """
     now = timezone.now()
     stale_cutoff = now - timedelta(minutes=STALE_SENDING_LOCK_MINUTES)
@@ -559,89 +627,93 @@ def dispatch_repair_notification_log(log_id, *, allow_retry_failed=False):
         ):
             return {'sent': False, 'reason': 'in_flight'}
 
-        log_obj.status = RepairNotificationLog.DeliveryStatus.SENDING
-        log_obj.attempt_count += 1
-        log_obj.last_attempt_at = now
-        log_obj.save(update_fields=['status', 'attempt_count', 'last_attempt_at', 'updated_at'])
-        appointment = log_obj.appointment
-        audience = log_obj.audience
+        outbox_entry = _ensure_outbox_for_repair_log(log_obj)
+        locked_outbox = EmailOutbox.objects.select_for_update().get(pk=outbox_entry.pk)
+
+        if locked_outbox.status == EmailOutbox.Status.DELIVERED:
+            if log_obj.status != RepairNotificationLog.DeliveryStatus.SENT:
+                log_obj.status = RepairNotificationLog.DeliveryStatus.SENT
+                log_obj.sent_at = locked_outbox.delivered_at or locked_outbox.provider_accepted_at or now
+                log_obj.last_error = ''
+                log_obj.save(update_fields=['status', 'sent_at', 'last_error', 'updated_at'])
+            return {'sent': False, 'reason': 'already_sent'}
+
+        if locked_outbox.status == EmailOutbox.Status.UNKNOWN:
+            return {'sent': False, 'reason': 'failed', 'error': locked_outbox.failure_reason}
+
+        if locked_outbox.status == EmailOutbox.Status.ACCEPTED_BY_PROVIDER:
+            if allow_retry_failed and (
+                log_obj.status == RepairNotificationLog.DeliveryStatus.FAILED
+                or (
+                    log_obj.status == RepairNotificationLog.DeliveryStatus.SENDING
+                    and (not log_obj.last_attempt_at or log_obj.last_attempt_at <= stale_cutoff)
+                )
+            ):
+                # Support explicit legacy repair-log resets for manual retry / stale lock tests.
+                locked_outbox.status = EmailOutbox.Status.FAILED
+                locked_outbox.next_retry_at = now
+                if locked_outbox.attempt_count >= MAX_EMAIL_RETRY_ATTEMPTS:
+                    locked_outbox.attempt_count = MAX_EMAIL_RETRY_ATTEMPTS - 1
+                locked_outbox.save(
+                    update_fields=['status', 'next_retry_at', 'attempt_count', 'updated_at']
+                )
+            else:
+                if log_obj.status != RepairNotificationLog.DeliveryStatus.SENT:
+                    log_obj.status = RepairNotificationLog.DeliveryStatus.SENT
+                    log_obj.sent_at = locked_outbox.provider_accepted_at or now
+                    log_obj.last_error = ''
+                    log_obj.save(update_fields=['status', 'sent_at', 'last_error', 'updated_at'])
+                return {'sent': False, 'reason': 'already_sent'}
+
+        if (
+            allow_retry_failed
+            and log_obj.status == RepairNotificationLog.DeliveryStatus.FAILED
+            and locked_outbox.status == EmailOutbox.Status.FAILED
+            and locked_outbox.next_retry_at is not None
+        ):
+            locked_outbox.last_attempt_at = log_obj.last_attempt_at
+            locked_outbox.save(update_fields=['last_attempt_at', 'updated_at'])
+
+        if (
+            log_obj.status == RepairNotificationLog.DeliveryStatus.SENDING
+            and (not log_obj.last_attempt_at or log_obj.last_attempt_at <= stale_cutoff)
+        ):
+            locked_outbox.status = EmailOutbox.Status.SENDING
+            locked_outbox.last_attempt_at = log_obj.last_attempt_at or stale_cutoff
+            locked_outbox.save(update_fields=['status', 'last_attempt_at', 'updated_at'])
+
+        outbox_id = locked_outbox.id
+        appointment_ref = log_obj.appointment.reference_number
         event_type = log_obj.event_type
         recipient_email = log_obj.recipient_email
-        context_flags = log_obj.context_flags
 
-    # External delivery executes strictly outside any open DB transaction.
-    safe_subject = ''
-    try:
-        if audience == RepairNotificationLog.Audience.CUSTOMER:
-            verified_email = get_verified_customer_email(appointment)
-            if not verified_email:
-                raise EmailDeliveryError('Customer account has no verified active email address.')
-            recipient_email = verified_email
-            msg = build_customer_repair_email(
-                appointment,
-                event_type=event_type,
-                context_flags=context_flags,
-            )
-        else:
-            msg = build_staff_repair_alert_email(appointment)
+    # Delegate send strictly outside DB transactions using repair module's provider lookup
+    result = dispatch_email_outbox_entry(
+        outbox_id,
+        allow_retry_failed=allow_retry_failed,
+        ignore_backoff=ignore_backoff,
+        provider_resolver=lambda: get_email_otp_provider(),
+    )
 
-        safe_subject = str(msg['subject'])[:255]
-        provider = get_email_otp_provider()
-        provider.send_email(
-            to=recipient_email,
-            subject=msg['subject'],
-            text=msg['text'],
-            html=msg['html'],
-            metadata={
-                'kind': f'repair_{audience}',
-                'reference_number': appointment.reference_number,
-                'event_type': event_type,
-                'idempotency_key': f'repair_log:{log_id}',
-            },
-        )
-    except Exception as exc:
-        safe_err = _sanitize_error_message(exc)
-        logger.warning(
-            'Repair email notification failed [log=%s ref=%s event=%s recipient=%s]: %s',
-            log_id,
-            appointment.reference_number,
-            event_type,
-            recipient_email,
-            safe_err,
-        )
-        try:
-            with transaction.atomic():
-                RepairNotificationLog.objects.filter(pk=log_id).update(
-                    status=RepairNotificationLog.DeliveryStatus.FAILED,
-                    subject=safe_subject,
-                    last_error=safe_err,
-                    updated_at=timezone.now(),
-                )
-        except Exception as db_exc:
-            logger.error(
-                'Unable to record failed repair notification status for log %s: %s',
-                log_id,
-                _sanitize_error_message(db_exc),
-            )
-        return {'sent': False, 'reason': 'failed', 'error': safe_err}
+    if result is None:
+        return {'sent': False, 'reason': 'not_found'}
 
-    try:
-        with transaction.atomic():
-            RepairNotificationLog.objects.filter(pk=log_id).update(
-                recipient_email=recipient_email,
-                status=RepairNotificationLog.DeliveryStatus.SENT,
-                subject=safe_subject,
-                last_error='',
-                sent_at=timezone.now(),
-                updated_at=timezone.now(),
-            )
-    except Exception as db_exc:
-        logger.error(
-            'Repair email sent for log %s, but status update failed: %s',
-            log_id,
-            _sanitize_error_message(db_exc),
-        )
-    return {'sent': True, 'reason': 'sent'}
+    if result.status in (
+        EmailOutbox.Status.ACCEPTED_BY_PROVIDER,
+        EmailOutbox.Status.DELIVERED,
+    ):
+        return {'sent': True, 'reason': 'sent'}
+
+    safe_err = _sanitize_error_message(result.failure_reason or 'Email delivery failed.')
+    logger.warning(
+        'Repair email notification failed [log=%s ref=%s event=%s recipient=%s]: %s',
+        log_id,
+        appointment_ref,
+        event_type,
+        recipient_email,
+        safe_err,
+    )
+    return {'sent': False, 'reason': 'failed', 'error': safe_err}
 
 
 def dispatch_repair_notification_logs(log_ids):
@@ -653,7 +725,11 @@ def dispatch_repair_notification_logs(log_ids):
 
 def retry_repair_notification_log(log_id):
     """Safely retry one failed/pending notification log without risking duplicate sends."""
-    return dispatch_repair_notification_log(log_id, allow_retry_failed=True)
+    return dispatch_repair_notification_log(
+        log_id,
+        allow_retry_failed=True,
+        ignore_backoff=True,
+    )
 
 
 def get_retryable_repair_notification_q(now=None):

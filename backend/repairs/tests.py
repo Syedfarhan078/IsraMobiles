@@ -1870,13 +1870,14 @@ class RepairNotificationAndAdminWorkflowTests(APITestCase):
         self.assertFalse(log_admin.has_add_permission(None))
         self.assertFalse(log_admin.has_delete_permission(None))
 
-        appt = create_repair_appointment(
-            customer=self.customer,
-            device_model=self.fixture['model'],
-            repair_category=self.fixture['cat_display'],
-            appointment_date=self.tomorrow_ist,
-            start_time=time(10, 0),
-        )
+        with patch('repairs.booking_services.get_ist_now', return_value=self.ist_now_fixed):
+            appt = create_repair_appointment(
+                customer=self.customer,
+                device_model=self.fixture['model'],
+                repair_category=self.fixture['cat_display'],
+                appointment_date=self.tomorrow_ist,
+                start_time=time(10, 0),
+            )
         form = RepairAppointmentAdminForm(instance=appt)
         choice_codes = [code for code, _ in form.fields['status'].choices]
         self.assertNotIn(RepairAppointment.AppointmentStatus.COMPLETED, choice_codes)
@@ -2175,3 +2176,42 @@ class RepairProductionHardeningTests(APITestCase):
         with self.assertNumQueries(0):
             badges = [appt_admin.notification_delivery_badge(obj) for obj in appts]
         self.assertTrue(all('2 sent' in str(badge) for badge in badges))
+
+    def test_preexisting_sent_repair_logs_are_never_resent_or_deleted_by_outbox_retries(self):
+        from django.core.management import call_command
+        from notifications.models import EmailOutbox
+
+        with patch('repairs.booking_services.get_ist_now', return_value=self.ist_now_fixed):
+            appt = create_repair_appointment(
+                customer=self.customer,
+                device_model=self.fixture['model'],
+                repair_category=self.fixture['cat_display'],
+                appointment_date=self.tomorrow_ist,
+                start_time=time(10, 0),
+            )
+
+        # Simulate historical pre-Phase-2A SENT log without linked EmailOutbox row
+        EmailOutbox.objects.filter(repair_appointment=appt).delete()
+        RepairNotificationLog.objects.filter(appointment=appt).delete()
+        legacy_sent = RepairNotificationLog.objects.create(
+            appointment=appt,
+            audience=RepairNotificationLog.Audience.CUSTOMER,
+            event_type=RepairNotificationLog.EventType.BOOKING_CREATED,
+            recipient_email='repaircust@gmail.com',
+            idempotency_key=f'appt:{appt.id}:customer:booking_created',
+            status=RepairNotificationLog.DeliveryStatus.SENT,
+            subject='Legacy sent email',
+            attempt_count=1,
+            sent_at=timezone.now(),
+        )
+        appt.admin_notes = 'SENSITIVE_ADMIN_NOTE_DO_NOT_EMAIL'
+        appt.save(update_fields=['admin_notes'])
+
+        InMemoryEmailOTPProvider.outbox.clear()
+        out = io.StringIO()
+        call_command('retry_failed_emails', limit=50, stdout=out)
+        call_command('retry_failed_repair_notifications', stdout=out)
+
+        self.assertEqual(len(InMemoryEmailOTPProvider.outbox), 0)
+        self.assertTrue(RepairNotificationLog.objects.filter(pk=legacy_sent.pk).exists())
+        self.assertFalse(EmailOutbox.objects.filter(repair_log=legacy_sent).exists())

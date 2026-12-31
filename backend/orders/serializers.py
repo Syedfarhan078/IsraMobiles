@@ -11,7 +11,7 @@ from inventory.services import reserve_stock_for_order
 from payments.gateway import is_razorpay_configured
 from payments.serializers import ManualUPIPaymentSafeSerializer
 from payments.services import get_safe_merchant_upi_config, is_upi_qr_configured
-from .emails import send_order_emails
+from .emails import queue_order_email_notifications
 from .models import Order, OrderItem, OrderStatusHistory
 
 
@@ -661,11 +661,9 @@ class OrderCreateSerializer(serializers.Serializer):
                 Order.PaymentMethod.PAY_ON_DELIVERY,
                 Order.PaymentMethod.UPI_QR,
             ):
-                transaction.on_commit(
-                    lambda order_id=order.id: send_order_emails(
-                        order_id,
-                        event='order_placed',
-                    )
+                queue_order_email_notifications(
+                    order,
+                    event='order_placed',
                 )
 
         return order

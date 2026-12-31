@@ -421,3 +421,364 @@ class CustomerNotificationTests(APITestCase):
         self.assertEqual(mark_all.data['unread_count'], 0)
         notif_b.refresh_from_db()
         self.assertFalse(notif_b.is_read)
+
+
+@override_settings(
+    EMAIL_DELIVERY_BACKEND='brevo',
+    BREVO_API_KEY='xkeysib-top-secret-test-key-999',
+    BREVO_SENDER_EMAIL='no-reply@isramobiles.in',
+    BREVO_SENDER_NAME='ISRA MOBILES\r\nBcc:evil@example.com',
+    BREVO_REPLY_TO_EMAIL='support@isramobiles.in',
+    BREVO_API_TIMEOUT_SECONDS=5,
+)
+class BrevoProviderAndOutboxTests(APITestCase):
+    def setUp(self):
+        self.category = Category.objects.create(name='Devices', slug='devices-brevo-test')
+        self.product = Product.objects.create(
+            name='Pixel 9',
+            slug='pixel-9',
+            category=self.category,
+            is_active=True,
+        )
+        self.variant = ProductVariant.objects.create(
+            product=self.product,
+            sku='PX9-128',
+            attributes={'Color': 'Obsidian'},
+            price=Decimal('69999.00'),
+            is_active=True,
+        )
+        Inventory.objects.create(variant=self.variant, on_hand_stock=10, reserved_stock=0)
+        self.order = Order.objects.create(
+            order_number='IM-ORD-BREVO01',
+            customer_name='Tariq Ahmed',
+            customer_mobile='9876543210',
+            customer_email='tariq@gmail.com',
+            fulfilment_method=Order.FulfilmentMethod.HOME_DELIVERY,
+            payment_method=Order.PaymentMethod.PAY_ON_DELIVERY,
+            payment_status=Order.PaymentStatus.PENDING,
+            order_status=Order.OrderStatus.PENDING,
+            building_details='10A',
+            street_locality='Brigade Road',
+            area='Ashok Nagar',
+            city='Bengaluru',
+            state='Karnataka',
+            pin_code='560001',
+            subtotal=Decimal('69999.00'),
+            total=Decimal('69999.00'),
+        )
+
+    def _create_outbox(self, *, key_suffix='1', recipient='tariq@gmail.com', event='order_placed'):
+        from .models import EmailOutbox
+        from .outbox import queue_email_outbox_event
+
+        entry, _ = queue_email_outbox_event(
+            idempotency_key=f'orders:order:{self.order.id}:{event}:{key_suffix}',
+            source_app=EmailOutbox.SourceApp.ORDERS,
+            source_entity_id=f'order:{self.order.id}',
+            event_type=event,
+            audience=EmailOutbox.Audience.CUSTOMER,
+            recipient_email=recipient,
+            order=self.order,
+        )
+        return entry
+
+    def test_brevo_201_acceptance_headers_sanitization_and_webhook_delivery_confirmation(self):
+        import io as pyio
+        from django.utils import timezone
+        from .models import EmailOutbox, EmailWebhookEvent
+        from .outbox import dispatch_email_outbox_entry
+
+        entry = self._create_outbox(key_suffix='accept1')
+        captured = {}
+
+        class _MockResp:
+            status = 201
+            def __init__(self, body_dict):
+                self._raw = json.dumps(body_dict).encode('utf-8')
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=10):
+            captured['url'] = req.full_url
+            captured['timeout'] = timeout
+            captured['api_key'] = req.headers.get('Api-key')
+            captured['payload'] = json.loads(req.data.decode('utf-8'))
+            return _MockResp({'messageId': '<msg-brevo-201@smtp.brevo>'})
+
+        with patch('notifications.email_providers.urllib.request.urlopen', side_effect=fake_urlopen):
+            updated = dispatch_email_outbox_entry(entry.id)
+
+        self.assertEqual(captured['url'], 'https://api.brevo.com/v3/smtp/email')
+        self.assertEqual(captured['timeout'], 5)
+        self.assertEqual(captured['api_key'], 'xkeysib-top-secret-test-key-999')
+        self.assertNotIn('\r', captured['payload']['sender']['name'])
+        self.assertNotIn('\n', captured['payload']['sender']['name'])
+        self.assertEqual(captured['payload']['replyTo'], {'email': 'support@isramobiles.in'})
+
+        # Acceptance by Brevo is strictly distinct from final DELIVERED status!
+        self.assertEqual(updated.status, EmailOutbox.Status.ACCEPTED_BY_PROVIDER)
+        self.assertEqual(updated.provider_name, 'brevo')
+        self.assertEqual(updated.provider_message_id, '<msg-brevo-201@smtp.brevo>')
+        self.assertIsNotNone(updated.provider_accepted_at)
+        self.assertIsNone(updated.delivered_at)
+
+        # Brevo webhook fails closed when BREVO_WEBHOOK_TOKEN is unset
+        webhook_url = reverse('brevo-webhook')
+        self.assertEqual(
+            self.client.post(webhook_url, {'event': 'delivered', 'message-id': '<msg-brevo-201@smtp.brevo>'}, format='json').status_code,
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+        # With token configured: reject missing/bad bearer, accept valid bearer, deduplicate replay
+        with override_settings(BREVO_WEBHOOK_TOKEN='webhook-bearer-secret-456'):
+            self.assertEqual(
+                self.client.post(webhook_url, {'event': 'delivered', 'message-id': '<msg-brevo-201@smtp.brevo>'}, format='json').status_code,
+                status.HTTP_401_UNAUTHORIZED,
+            )
+            self.assertEqual(
+                self.client.post(
+                    webhook_url,
+                    {'event': 'delivered', 'message-id': '<msg-brevo-201@smtp.brevo>'},
+                    format='json',
+                    HTTP_AUTHORIZATION='Bearer wrong-token',
+                ).status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+            ok_res = self.client.post(
+                webhook_url,
+                {
+                    'event': 'delivered',
+                    'message-id': '<msg-brevo-201@smtp.brevo>',
+                    'email': 'tariq@gmail.com',
+                    'ts_event': 1798690000,
+                },
+                format='json',
+                HTTP_AUTHORIZATION='Bearer webhook-bearer-secret-456',
+            )
+            self.assertEqual(ok_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(ok_res.data['processed'], 1)
+
+            # Duplicate replay does not reprocess
+            dup_res = self.client.post(
+                webhook_url,
+                {
+                    'event': 'delivered',
+                    'message-id': '<msg-brevo-201@smtp.brevo>',
+                    'email': 'tariq@gmail.com',
+                    'ts_event': 1798690000,
+                },
+                format='json',
+                HTTP_AUTHORIZATION='Bearer webhook-bearer-secret-456',
+            )
+            self.assertEqual(dup_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(dup_res.data['duplicates'], 1)
+
+            # Post-delivered hard_bounce never downgrades DELIVERED state
+            self.client.post(
+                webhook_url,
+                {'event': 'hard_bounce', 'message-id': '<msg-brevo-201@smtp.brevo>', 'ts_event': 1798690099},
+                format='json',
+                HTTP_AUTHORIZATION='Bearer webhook-bearer-secret-456',
+            )
+
+        updated.refresh_from_db()
+        self.assertEqual(updated.status, EmailOutbox.Status.DELIVERED)
+        self.assertIsNotNone(updated.delivered_at)
+        self.assertEqual(EmailWebhookEvent.objects.filter(outbox_entry=updated).count(), 2)
+
+        # Hard bounce on a still ACCEPTED_BY_PROVIDER entry moves it to FAILED without auto-retry
+        bounced = self._create_outbox(key_suffix='bounce1', recipient='bounce1@gmail.com')
+        bounced.status = EmailOutbox.Status.ACCEPTED_BY_PROVIDER
+        bounced.provider_name = 'brevo'
+        bounced.provider_message_id = '<msg-brevo-bounce1@smtp.brevo>'
+        bounced.save(update_fields=['status', 'provider_name', 'provider_message_id'])
+        with override_settings(BREVO_WEBHOOK_TOKEN='webhook-bearer-secret-456'):
+            b_res = self.client.post(
+                webhook_url,
+                {
+                    'event': 'hard_bounce',
+                    'message-id': '<msg-brevo-bounce1@smtp.brevo>',
+                    'reason': 'Mailbox does not exist',
+                    'ts_event': 1798690123,
+                },
+                format='json',
+                HTTP_AUTHORIZATION='Bearer webhook-bearer-secret-456',
+            )
+        self.assertEqual(b_res.status_code, status.HTTP_200_OK)
+        bounced.refresh_from_db()
+        self.assertEqual(bounced.status, EmailOutbox.Status.FAILED)
+        self.assertIsNone(bounced.next_retry_at)
+        self.assertIn('Mailbox does not exist', bounced.failure_reason)
+
+    def test_brevo_error_classifications_secret_redaction_and_unknown_never_retried(self):
+        import io as pyio
+        import urllib.error
+        from datetime import timedelta
+        from django.core.management import call_command
+        from django.utils import timezone
+        from .models import EmailOutbox
+        from .outbox import dispatch_email_outbox_entry, MAX_EMAIL_RETRY_ATTEMPTS
+
+        # 1. HTTP 401 -> permanent error, next_retry_at=None, API key redacted
+        e401 = self._create_outbox(key_suffix='401', recipient='u401@gmail.com')
+        err_401 = urllib.error.HTTPError(
+            'https://api.brevo.com/v3/smtp/email',
+            401,
+            'Unauthorized',
+            {},
+            pyio.BytesIO(b'{"message":"Invalid xkeysib-top-secret-test-key-999"}'),
+        )
+        with patch('notifications.email_providers.urllib.request.urlopen', side_effect=err_401):
+            r401 = dispatch_email_outbox_entry(e401.id)
+        self.assertEqual(r401.status, EmailOutbox.Status.FAILED)
+        self.assertIsNone(r401.next_retry_at)
+        self.assertNotIn('xkeysib-top-secret-test-key-999', r401.failure_reason)
+
+        # 2. HTTP 400 -> permanent error, next_retry_at=None
+        e400 = self._create_outbox(key_suffix='400', recipient='u400@gmail.com')
+        err_400 = urllib.error.HTTPError(
+            'https://api.brevo.com/v3/smtp/email',
+            400,
+            'Bad Request',
+            {},
+            pyio.BytesIO(b'{"message":"invalid recipient"}'),
+        )
+        with patch('notifications.email_providers.urllib.request.urlopen', side_effect=err_400):
+            r400 = dispatch_email_outbox_entry(e400.id)
+        self.assertEqual(r400.status, EmailOutbox.Status.FAILED)
+        self.assertIsNone(r400.next_retry_at)
+
+        # 3. HTTP 402 Quota & 429 Rate limit & 500 Server Error -> transient with backoff next_retry_at
+        for code in (402, 429, 502):
+            e_tr = self._create_outbox(key_suffix=f'c{code}', recipient=f'u{code}@gmail.com')
+            err = urllib.error.HTTPError(
+                'https://api.brevo.com/v3/smtp/email',
+                code,
+                'Transient',
+                {},
+                pyio.BytesIO(b'{"message":"try later"}'),
+            )
+            with patch('notifications.email_providers.urllib.request.urlopen', side_effect=err):
+                r_tr = dispatch_email_outbox_entry(e_tr.id)
+            self.assertEqual(r_tr.status, EmailOutbox.Status.FAILED)
+            self.assertIsNotNone(r_tr.next_retry_at)
+
+        # 4. Timeout & Malformed 2xx (missing messageId) -> UNKNOWN, NEVER auto-retried
+        e_to = self._create_outbox(key_suffix='timeout', recipient='uto@gmail.com')
+        with patch('notifications.email_providers.urllib.request.urlopen', side_effect=TimeoutError('timed out')):
+            r_to = dispatch_email_outbox_entry(e_to.id)
+        self.assertEqual(r_to.status, EmailOutbox.Status.UNKNOWN)
+        self.assertIsNone(r_to.next_retry_at)
+
+        e_bad2xx = self._create_outbox(key_suffix='bad2xx', recipient='ubad@gmail.com')
+        class _BadResp:
+            status = 201
+            def read(self):
+                return b'{"ok":true}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+        with patch('notifications.email_providers.urllib.request.urlopen', return_value=_BadResp()):
+            r_bad2xx = dispatch_email_outbox_entry(e_bad2xx.id)
+        self.assertEqual(r_bad2xx.status, EmailOutbox.Status.UNKNOWN)
+
+        # 5. retry_failed_emails skips UNKNOWN, skips permanent (401/400), skips not-due backoff, retries due transient
+        out_buf = pyio.StringIO()
+        call_attempts = []
+
+        class _OkResp:
+            status = 201
+            def read(self):
+                return b'{"messageId":"<recovered@brevo>"}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def count_urlopen(req, timeout=10):
+            call_attempts.append(json.loads(req.data.decode('utf-8'))['to'][0]['email'])
+            return _OkResp()
+
+        # First run respects backoff -> 0 retried immediately
+        with patch('notifications.email_providers.urllib.request.urlopen', side_effect=count_urlopen):
+            call_command('retry_failed_emails', stdout=out_buf)
+        self.assertEqual(call_attempts, [])
+
+        # Make 429 entry due and exhaust 502 attempts to cap
+        EmailOutbox.objects.filter(recipient_email='u429@gmail.com').update(
+            next_retry_at=timezone.now() - timedelta(seconds=10)
+        )
+        EmailOutbox.objects.filter(recipient_email='u502@gmail.com').update(
+            attempt_count=MAX_EMAIL_RETRY_ATTEMPTS,
+            next_retry_at=timezone.now() - timedelta(seconds=10),
+        )
+        with patch('notifications.email_providers.urllib.request.urlopen', side_effect=count_urlopen):
+            call_command('retry_failed_emails', stdout=out_buf)
+        # Only u429@gmail.com is retried; u401, u400, u402(not due), u502(max attempts), uto(UNKNOWN), ubad(UNKNOWN) skipped!
+        self.assertEqual(call_attempts, ['u429@gmail.com'])
+        self.assertEqual(
+            EmailOutbox.objects.get(recipient_email='u429@gmail.com').status,
+            EmailOutbox.Status.ACCEPTED_BY_PROVIDER,
+        )
+
+    def test_admin_retry_action_respects_unknown_and_accepted_protections(self):
+        from django.contrib import admin
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        from django.test import RequestFactory
+        from .admin import EmailOutboxAdmin, retry_failed_outbox_action
+        from .models import EmailOutbox
+
+        self.assertIn(EmailOutbox, admin.site._registry)
+        outbox_admin = admin.site._registry[EmailOutbox]
+        self.assertIsInstance(outbox_admin, EmailOutboxAdmin)
+        self.assertFalse(outbox_admin.has_add_permission(None))
+        self.assertFalse(outbox_admin.has_change_permission(None))
+        self.assertFalse(outbox_admin.has_delete_permission(None))
+
+        accepted_e = self._create_outbox(key_suffix='adm1', recipient='a1@gmail.com')
+        accepted_e.status = EmailOutbox.Status.ACCEPTED_BY_PROVIDER
+        accepted_e.save(update_fields=['status'])
+
+        unknown_e = self._create_outbox(key_suffix='adm2', recipient='a2@gmail.com')
+        unknown_e.status = EmailOutbox.Status.UNKNOWN
+        unknown_e.save(update_fields=['status'])
+
+        failed_e = self._create_outbox(key_suffix='adm3', recipient='a3@gmail.com')
+        failed_e.status = EmailOutbox.Status.FAILED
+        failed_e.save(update_fields=['status'])
+
+        req = RequestFactory().post('/admin/notifications/emailoutbox/')
+        setattr(req, 'session', 'session')
+        setattr(req, '_messages', FallbackStorage(req))
+
+        class _OkResp:
+            status = 201
+            def read(self):
+                return b'{"messageId":"<adm-recovered@brevo>"}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        sent_to = []
+        def spy_urlopen(req_obj, timeout=10):
+            sent_to.append(json.loads(req_obj.data.decode('utf-8'))['to'][0]['email'])
+            return _OkResp()
+
+        with patch('notifications.email_providers.urllib.request.urlopen', side_effect=spy_urlopen):
+            retry_failed_outbox_action(
+                outbox_admin,
+                req,
+                EmailOutbox.objects.filter(pk__in=[accepted_e.id, unknown_e.id, failed_e.id]),
+            )
+
+        self.assertEqual(sent_to, ['a3@gmail.com'])
+        failed_e.refresh_from_db()
+        unknown_e.refresh_from_db()
+        self.assertEqual(failed_e.status, EmailOutbox.Status.ACCEPTED_BY_PROVIDER)
+        self.assertEqual(unknown_e.status, EmailOutbox.Status.UNKNOWN)
