@@ -16,6 +16,17 @@ class HealthCheckTests(SimpleTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['status'], 'success')
 
+        head_response = client.head('/api/health/')
+        self.assertEqual(head_response.status_code, 200)
+
+        html_accept_response = client.get(
+            '/api/health/',
+            HTTP_ACCEPT='text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        )
+        self.assertEqual(html_accept_response.status_code, 200)
+        self.assertIn('application/json', html_accept_response.get('Content-Type', ''))
+        self.assertLessEqual(len(html_accept_response.content), 150)
+
 
 class CloudinaryMediaStorageTests(SimpleTestCase):
     def test_save_passes_bytes_sanitizes_long_names_and_handles_url_prefix(self):
